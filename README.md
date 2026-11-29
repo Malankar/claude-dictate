@@ -67,7 +67,12 @@ The menu-bar icon shows the state, the last result, "Copy last transcript",
 - ClaudeDictate does not log transcripts, but Claude Code keeps submitted
   prompts in its local prompt history.
 - The hidden session loads none of your Claude Code plugins, hooks or MCP
-  servers (`--setting-sources project --strict-mcp-config`).
+  servers (`--setting-sources project --strict-mcp-config`), and it has no
+  tools (`--tools ""`). Even if a prompt got past the hook, Claude could only
+  reply with text; it could not read files or run commands.
+- The transcript is marked as transient on the clipboard, so clipboard
+  managers that respect that marker do not keep it.
+- The app sees key presses only to notice Fn. It does not record or store them.
 - It depends on Claude Code's keys and screen text, so a Claude Code update can
   break it.
 - This uses Claude Code in a way Anthropic does not document. Check the terms

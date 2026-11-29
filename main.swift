@@ -157,8 +157,9 @@ final class ClaudeSession {
 
     private func prepareFiles() throws {
         try fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
-        // The hook saves the submitted prompt and exits 2, which blocks the prompt.
-        let hook = "/usr/bin/jq -r .prompt > \"$DICTATION_OUT.tmp\" && /bin/mv \"$DICTATION_OUT.tmp\" \"$DICTATION_OUT\"; "
+        // The hook saves the hook input (JSON with the prompt) and always exits 2,
+        // which blocks the prompt so it is never sent to a model.
+        let hook = "/bin/cat > \"$DICTATION_OUT.tmp\" && /bin/mv \"$DICTATION_OUT.tmp\" \"$DICTATION_OUT\"; "
             + "echo 'dictation captured' >&2; exit 2"
         let settings: [String: Any] = [
             "voice": ["enabled": voiceEnabled, "mode": "tap", "autoSubmit": true],
@@ -237,7 +238,10 @@ final class ClaudeSession {
 
     private func spawn(_ claude: String) {
         // Only the helper's own settings are loaded: no user hooks, plugins or MCP servers.
-        let args = [claude, "--settings", settingsURL.path, "--setting-sources", "project", "--strict-mcp-config"]
+        // `--tools ""` gives the session no tools, so even if a prompt ever got past the
+        // hook, Claude could only reply with text and could not touch files or run commands.
+        let args = [claude, "--settings", settingsURL.path, "--setting-sources", "project",
+                    "--strict-mcp-config", "--tools", ""]
 
         var env = Self.childEnvironment(extraPath: URL(fileURLWithPath: claude).deletingLastPathComponent().path)
         env["TERM"] = "xterm-256color"
@@ -423,7 +427,8 @@ final class ClaudeSession {
             if let data = try? Data(contentsOf: transcriptURL) {
                 timer.invalidate()
                 try? fm.removeItem(at: transcriptURL)
-                let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let text = ((json?["prompt"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 log("captured \(text.count) characters after \(String(format: "%.1f", elapsed))s")
                 self.onTranscript?(text.isEmpty ? nil : text)
                 self.finishDictation()
@@ -434,7 +439,7 @@ final class ClaudeSession {
             } else if elapsed > timeout {
                 timer.invalidate()
                 let text = self.screenText()
-                log("no transcript; screen tail: \(String(text.suffix(300)))")
+                log("no transcript captured")
                 if text.contains("disabledbyyourorganization") {
                     self.onNotice?("Voice is disabled by your organization's policy")
                 } else {
@@ -744,6 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitors = [flags, keys].compactMap { $0 }
         hotKeyRegistered = monitors.count == 2
         log("Fn key monitors installed: \(hotKeyRegistered)")
+        shownReadyHint = false
         render(session.state)
     }
 
@@ -753,7 +759,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alone = modifiers.subtracting([.function, .capsLock, .numericPad]).isEmpty
         if down && !fnDown && alone && event.keyCode == UInt16(kVK_Function) {
             fnDown = true
-            let start = DispatchWorkItem { [weak self] in self?.session.beginRecording() }
+            let start = DispatchWorkItem { [weak self] in self?.hotKeyStart() }
             pendingStart = start
             DispatchQueue.main.asyncAfter(deadline: .now() + fnHoldDelay, execute: start)
         } else if !down && fnDown {
@@ -763,6 +769,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if fnDown && !alone {
             cancelPendingStart()
         }
+    }
+
+    private func hotKeyStart() {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .denied {
+            overlay.show("Microphone is off. Allow ClaudeDictate in Privacy & Security", color: .systemOrange,
+                         pulse: false, hideAfter: 3.5)
+            resultLine.title = "Last: microphone access is off"
+            return
+        }
+        if session.state != .ready {
+            overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
+        }
+        session.beginRecording()
     }
 
     private func cancelPendingStart() {
@@ -811,10 +830,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
         case .ready:
             // After a dictation, deliver() already showed the result or hid the indicator.
-            if hotKeyRegistered && !shownReadyHint {
+            if !shownReadyHint {
                 shownReadyHint = true
-                overlay.show("ClaudeDictate is ready. Hold \(hotKeyLabel) to dictate", color: .systemGreen,
-                             pulse: false, hideAfter: 3)
+                if hotKeyRegistered {
+                    overlay.show("ClaudeDictate is ready. Hold \(hotKeyLabel) to dictate", color: .systemGreen,
+                                 pulse: false, hideAfter: 3)
+                } else {
+                    overlay.show("Almost ready: allow ClaudeDictate under Accessibility", color: .systemOrange,
+                                 pulse: false, hideAfter: 6)
+                }
             }
         default:
             overlay.hide()
@@ -839,6 +863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let saved = Self.snapshot(pasteboard)
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         guard AXIsProcessTrusted() else {
             resultLine.title = "Last: copied \(text.count) characters (press Command+V)"
             overlay.show("Copied. Press Command+V to paste", color: .systemGreen, pulse: false, hideAfter: 2.5)
