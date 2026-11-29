@@ -34,8 +34,9 @@ ClaudeDictate checks the first three at launch and tells you what is missing.
 
 ## Install
 
-1. Unzip `ClaudeDictate-<version>.zip` and move `ClaudeDictate.app` to
-   `/Applications`.
+1. Download `ClaudeDictate-<version>.zip` from the
+   [Releases page](https://github.com/Malankar/claude-dictate/releases), unzip
+   it, and move `ClaudeDictate.app` to `/Applications`.
 2. Open it. The app is not notarised, so macOS blocks the first launch. Open
    System Settings → Privacy & Security and choose "Open Anyway".
 3. Allow the microphone when asked.
@@ -103,3 +104,7 @@ Self-test, which types text in place of speech and keeps the microphone off:
 ```
 ./build/ClaudeDictate.app/Contents/MacOS/ClaudeDictate --selftest
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
