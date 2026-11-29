@@ -668,6 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var trustTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        quitOtherCopies()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -715,6 +716,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerHotKey()
         render(.starting)
         session.start()
+    }
+
+    /// Only one copy may run, because copies share the session folder and the
+    /// transcript file (two copies would paste every dictation twice). The newest
+    /// copy wins, so opening a newly installed version replaces the old one.
+    private func quitOtherCopies() {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .filter { $0.processIdentifier != me }
+        guard !others.isEmpty else { return }
+        log("asking \(others.count) other running copy to quit")
+        others.forEach { $0.terminate() }
+        let deadline = Date().addingTimeInterval(3)
+        while others.contains(where: { !$0.isTerminated }) && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        others.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
