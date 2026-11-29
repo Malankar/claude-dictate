@@ -1,12 +1,14 @@
 #!/bin/sh
-# Builds ClaudeDictate.app (Apple silicon + Intel) into ./build and a zip into ./dist.
+# Builds ClaudeDictate.app (Apple silicon + Intel) into ./build and a
+# drag-to-install disk image into ./dist.
 set -eu
 cd "$(dirname "$0")"
 app="build/ClaudeDictate.app"
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
-rm -rf "$app" build/arm64 build/x86_64
-mkdir -p "$app/Contents/MacOS" dist
+rm -rf "$app" build/arm64 build/x86_64 build/dmg
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
 cp Info.plist "$app/Contents/Info.plist"
+cp icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift \
     -framework AppKit -framework AVFoundation -framework Carbon -framework ServiceManagement \
@@ -16,6 +18,13 @@ lipo -create build/arm64 build/x86_64 -output "$app/Contents/MacOS/ClaudeDictate
 rm build/arm64 build/x86_64
 # Ad-hoc signature: macOS needs one to remember microphone and Accessibility grants.
 codesign --force --sign - "$app"
-rm -f "dist/ClaudeDictate-$version.zip"
-ditto -c -k --keepParent "$app" "dist/ClaudeDictate-$version.zip"
-echo "Built $(pwd)/$app and dist/ClaudeDictate-$version.zip"
+
+# Disk image: the app next to a shortcut to /Applications, so users drag one onto the other.
+dmg="dist/ClaudeDictate-$version.dmg"
+mkdir -p build/dmg
+ditto "$app" build/dmg/ClaudeDictate.app
+ln -s /Applications build/dmg/Applications
+rm -f "$dmg"
+hdiutil create -quiet -volname "ClaudeDictate $version" -srcfolder build/dmg -fs HFS+ -format UDZO "$dmg"
+rm -rf build/dmg
+echo "Built $(pwd)/$app and $dmg"

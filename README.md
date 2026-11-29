@@ -1,3 +1,5 @@
+<img src="icon/AppIcon-1024.png" width="128" alt="ClaudeDictate icon">
+
 # ClaudeDictate
 
 A small macOS menu-bar helper for push-to-talk dictation. Hold **Fn**, speak,
@@ -34,9 +36,10 @@ ClaudeDictate checks the first three at launch and tells you what is missing.
 
 ## Install
 
-1. Download `ClaudeDictate-<version>.zip` from the
-   [Releases page](https://github.com/Malankar/claude-dictate/releases), unzip
-   it, and move `ClaudeDictate.app` to `/Applications`.
+1. Download `ClaudeDictate-<version>.dmg` from the
+   [Releases page](https://github.com/Malankar/claude-dictate/releases), open
+   it, and drag ClaudeDictate onto the Applications folder next to it. Then
+   eject the disk image.
 2. Open it. The app is not notarised, so macOS blocks the first launch. Open
    System Settings → Privacy & Security and choose "Open Anyway".
 3. Allow the microphone when asked.
@@ -97,7 +100,15 @@ Needs the Xcode Command Line Tools.
 ```
 
 This produces `build/ClaudeDictate.app` (Apple silicon and Intel) and
-`dist/ClaudeDictate-<version>.zip`.
+`dist/ClaudeDictate-<version>.dmg`.
+
+The icon is drawn by `icon/make_icon.swift`. To change it, edit that file and
+regenerate `icon/AppIcon.icns`:
+
+```
+swiftc -O icon/make_icon.swift -framework AppKit -o build/make_icon
+build/make_icon icon        # red app icon (add "blue" for the alternative)
+```
 
 Self-test, which types text in place of speech and keeps the microphone off:
 
