@@ -543,6 +543,8 @@ enum AudioInputs {
 /// Asks GitHub for the newest release.
 enum Updates {
     static let latestAPI = URL(string: "https://api.github.com/repos/Malankar/claude-dictate/releases/latest")!
+    /// Downloads are only taken from this project's own release files.
+    static let releaseDownloads = "https://github.com/Malankar/claude-dictate/releases/download/"
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
@@ -567,8 +569,8 @@ enum Updates {
                       let tag = json["tag_name"] as? String,
                       let page = (json["html_url"] as? String).flatMap(URL.init(string:)) {
                 let assets = json["assets"] as? [[String: Any]] ?? []
-                let dmg = assets.first { $0["name"] as? String == "ClaudeDictate.dmg" }
-                    .flatMap { $0["browser_download_url"] as? String }.flatMap(URL.init(string:))
+                let link = assets.first { $0["name"] as? String == "ClaudeDictate.dmg" }?["browser_download_url"] as? String
+                let dmg = link.flatMap { $0.hasPrefix(releaseDownloads) ? URL(string: $0) : nil }
                 result = .success(Release(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag,
                                           page: page, dmg: dmg))
             } else {
@@ -620,11 +622,12 @@ final class Updater {
         return String(line.dropFirst("designated => ".count))
     }()
 
-    /// The app can replace itself only where the user may write, for example
-    /// /Applications, and not when it runs from the read-only disk image.
+    /// The app replaces itself only when it is signed with the maintainer's
+    /// certificate (so it can insist on the same signature), and only where the
+    /// user may write, for example /Applications, not from the disk image.
     static var canInstall: Bool {
         let bundle = Bundle.main.bundleURL
-        return bundle.pathExtension == "app"
+        return signingRequirement != nil && bundle.pathExtension == "app"
             && fm.isWritableFile(atPath: bundle.deletingLastPathComponent().path)
             && fm.isWritableFile(atPath: bundle.path)
     }
@@ -684,8 +687,8 @@ final class Updater {
             try? fm.removeItem(at: stagedApp)
             return "The download's signature is broken"
         }
-        if let requirement = Self.signingRequirement,
-           !Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=" + requirement, stagedApp.path]) {
+        guard let requirement = Self.signingRequirement,
+              Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=" + requirement, stagedApp.path]) else {
             try? fm.removeItem(at: stagedApp)
             return "The download is not signed with the same certificate as this app"
         }
@@ -705,32 +708,38 @@ final class Updater {
     }
 
     /// The shell script that swaps the app once this copy has quit, then opens
-    /// the new one. Arguments: this app's process ID, its path, the staged app,
-    /// and "reset" when the new build's signature will not match the old grants.
+    /// it. Arguments: this app's process ID, its path, the staged app, and the
+    /// signing requirement the new copy must meet.
+    ///
+    /// The signature is checked again on the copy that is moved into place,
+    /// because the staged app sat in a user-writable folder since it was checked.
+    /// If anything fails, the old app stays (or is put back) and is reopened.
     static let installScript = """
-        pid="$1"; target="$2"; staged="$3"; permissions="$4"
+        pid="$1"; target="$2"; staged="$3"; requirement="$4"
         while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
-        rm -rf "$target.new"
-        if /usr/bin/ditto "$staged" "$target.new"; then
-          rm -rf "$target" && mv "$target.new" "$target" && rm -rf "$staged"
+        rm -rf "$target.new" "$target.old"
+        if /usr/bin/ditto "$staged" "$target.new" \\
+           && /usr/bin/codesign --verify --deep --strict "-R=$requirement" "$target.new" \\
+           && mv "$target" "$target.old"; then
+          if mv "$target.new" "$target"; then
+            rm -rf "$target.old"
+          else
+            mv "$target.old" "$target"
+          fi
         fi
-        # An ad-hoc build has a new signature every time, so its old Accessibility entry
-        # no longer matches. Clearing it lets macOS ask again instead of showing a stale
-        # switch. Builds signed with the same certificate keep their grants.
-        if [ "$permissions" = reset ]; then
-          /usr/bin/tccutil reset Accessibility local.claude-dictate.helper >/dev/null 2>&1
-        fi
+        rm -rf "$target.new" "$staged"
         /usr/bin/open "$target"
         """
 
     /// Starts the swap script and returns; the caller then quits the app.
     func install() -> Bool {
-        guard staged != nil, fm.fileExists(atPath: stagedApp.path) else { return false }
+        guard staged != nil, fm.fileExists(atPath: stagedApp.path),
+              let requirement = Self.signingRequirement else { return false }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", Self.installScript, "install-update",
                              String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath, stagedApp.path,
-                             Self.signingRequirement == nil ? "reset" : "keep"]
+                             requirement]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return false }

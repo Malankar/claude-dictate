@@ -112,8 +112,9 @@ microphone.
   `~/Library/Application Support/ClaudeDictate/helper.log`.
 - A build from source has an ad-hoc signature, because the signing
   certificate is not in the repository. Its signature changes on every
-  rebuild, so macOS asks for the Accessibility permission again. It can still
-  update itself to a release, but cannot check the release's certificate.
+  rebuild, so macOS asks for the Accessibility permission again. It does not
+  update itself, because it cannot check a release's certificate; "Check for
+  Updates…" opens the release page instead.
 
 ## Build
 
