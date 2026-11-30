@@ -538,6 +538,207 @@ enum AudioInputs {
     }
 }
 
+// MARK: - Updates
+
+/// Asks GitHub for the newest release.
+enum Updates {
+    static let latestAPI = URL(string: "https://api.github.com/repos/Malankar/claude-dictate/releases/latest")!
+    static var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    struct Release {
+        let version: String
+        let page: URL
+        /// The release's ClaudeDictate.dmg, when it has one.
+        let dmg: URL?
+    }
+
+    /// Calls `done` on the main queue.
+    static func fetchLatest(_ done: @escaping (Result<Release, Error>) -> Void) {
+        var request = URLRequest(url: latestAPI, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let result: Result<Release, Error>
+            if let error {
+                result = .failure(error)
+            } else if let data, (response as? HTTPURLResponse)?.statusCode == 200,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = json["tag_name"] as? String,
+                      let page = (json["html_url"] as? String).flatMap(URL.init(string:)) {
+                let assets = json["assets"] as? [[String: Any]] ?? []
+                let dmg = assets.first { $0["name"] as? String == "ClaudeDictate.dmg" }
+                    .flatMap { $0["browser_download_url"] as? String }.flatMap(URL.init(string:))
+                result = .success(Release(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag,
+                                          page: page, dmg: dmg))
+            } else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                result = .failure(NSError(domain: "ClaudeDictate", code: code, userInfo: [
+                    NSLocalizedDescriptionKey: "GitHub answered with status \(code)."]))
+            }
+            DispatchQueue.main.async { done(result) }
+        }.resume()
+    }
+
+    /// Compares versions such as "0.10.0" and "0.4.0" number by number.
+    static func isNewer(_ candidate: String, than current: String) -> Bool {
+        let a = candidate.split(separator: ".").map { Int($0) ?? 0 }
+        let b = current.split(separator: ".").map { Int($0) ?? 0 }
+        for index in 0..<max(a.count, b.count) {
+            let x = index < a.count ? a[index] : 0
+            let y = index < b.count ? b[index] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+}
+
+/// Downloads a newer release in the background and keeps a checked copy of
+/// the app ready, so "Restart to Update" only has to swap the app and reopen it.
+final class Updater {
+    let folder = dataDir.appendingPathComponent("updates")
+    var stagedApp: URL { folder.appendingPathComponent("ClaudeDictate.app") }
+    private(set) var staged: Updates.Release?
+    private(set) var busy = false
+
+    /// This app's designated requirement when it is signed with the maintainer's
+    /// certificate, for example `identifier "…" and certificate leaf = H"…"`.
+    /// An update must meet it, so only builds signed with the same key install,
+    /// and macOS keeps this app's permissions. Nil for ad-hoc builds.
+    static let signingRequirement: String? = {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["-d", "-r-", Bundle.main.bundlePath]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        guard (try? process.run()) != nil else { return nil }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        guard let line = output.split(separator: "\n").first(where: { $0.hasPrefix("designated => ") }),
+              line.contains("certificate leaf") else { return nil }
+        return String(line.dropFirst("designated => ".count))
+    }()
+
+    /// The app can replace itself only where the user may write, for example
+    /// /Applications, and not when it runs from the read-only disk image.
+    static var canInstall: Bool {
+        let bundle = Bundle.main.bundleURL
+        return bundle.pathExtension == "app"
+            && fm.isWritableFile(atPath: bundle.deletingLastPathComponent().path)
+            && fm.isWritableFile(atPath: bundle.path)
+    }
+
+    /// Calls `done` on the main queue with nil on success, or the reason it failed.
+    func prepare(_ release: Updates.Release, done: @escaping (String?) -> Void) {
+        guard !busy else { return }
+        if staged?.version == release.version { done(nil); return }
+        guard let dmg = release.dmg else { done("The release has no ClaudeDictate.dmg"); return }
+        busy = true
+        log("downloading update \(release.version)")
+        URLSession.shared.downloadTask(with: dmg) { [self] file, response, error in
+            var problem: String?
+            if let error {
+                problem = error.localizedDescription
+            } else if let file, (response as? HTTPURLResponse)?.statusCode == 200 {
+                problem = unpack(file, expecting: release.version)
+            } else {
+                problem = "Download failed with status \((response as? HTTPURLResponse)?.statusCode ?? 0)"
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                if problem == nil { self.staged = release }
+                log(problem.map { "update not ready: \($0)" } ?? "update \(release.version) is ready")
+                done(problem)
+            }
+        }.resume()
+    }
+
+    /// Copies the app out of the disk image and checks that it is the right app,
+    /// the right version, and has an intact signature. Runs off the main thread.
+    private func unpack(_ download: URL, expecting version: String) -> String? {
+        let image = folder.appendingPathComponent("download.dmg")
+        let mount = folder.appendingPathComponent("mount")
+        try? fm.removeItem(at: stagedApp)
+        try? fm.removeItem(at: image)
+        do {
+            try fm.createDirectory(at: mount, withIntermediateDirectories: true)
+            try fm.moveItem(at: download, to: image)
+        } catch {
+            return "Could not save the download"
+        }
+        defer { try? fm.removeItem(at: image) }
+        guard Self.run("/usr/bin/hdiutil", ["attach", image.path, "-nobrowse", "-readonly", "-noautoopen",
+                                           "-mountpoint", mount.path]) else {
+            return "Could not open the disk image"
+        }
+        let copied = Self.run("/usr/bin/ditto", [mount.appendingPathComponent("ClaudeDictate.app").path, stagedApp.path])
+        _ = Self.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+        guard copied else { return "Could not copy the app out of the disk image" }
+        let bundle = Bundle(url: stagedApp)
+        guard bundle?.bundleIdentifier == Bundle.main.bundleIdentifier else { return "The download is a different app" }
+        guard bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version else {
+            return "The download has the wrong version"
+        }
+        guard Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp.path]) else {
+            try? fm.removeItem(at: stagedApp)
+            return "The download's signature is broken"
+        }
+        if let requirement = Self.signingRequirement,
+           !Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=" + requirement, stagedApp.path]) {
+            try? fm.removeItem(at: stagedApp)
+            return "The download is not signed with the same certificate as this app"
+        }
+        _ = Self.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stagedApp.path])
+        return nil
+    }
+
+    private static func run(_ tool: String, _ arguments: [String]) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
+
+    /// The shell script that swaps the app once this copy has quit, then opens
+    /// the new one. Arguments: this app's process ID, its path, the staged app,
+    /// and "reset" when the new build's signature will not match the old grants.
+    static let installScript = """
+        pid="$1"; target="$2"; staged="$3"; permissions="$4"
+        while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+        rm -rf "$target.new"
+        if /usr/bin/ditto "$staged" "$target.new"; then
+          rm -rf "$target" && mv "$target.new" "$target" && rm -rf "$staged"
+        fi
+        # An ad-hoc build has a new signature every time, so its old Accessibility entry
+        # no longer matches. Clearing it lets macOS ask again instead of showing a stale
+        # switch. Builds signed with the same certificate keep their grants.
+        if [ "$permissions" = reset ]; then
+          /usr/bin/tccutil reset Accessibility local.claude-dictate.helper >/dev/null 2>&1
+        fi
+        /usr/bin/open "$target"
+        """
+
+    /// Starts the swap script and returns; the caller then quits the app.
+    func install() -> Bool {
+        guard staged != nil, fm.fileExists(atPath: stagedApp.path) else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", Self.installScript, "install-update",
+                             String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath, stagedApp.path,
+                             Self.signingRequirement == nil ? "reset" : "keep"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        log("installing update \(staged?.version ?? "?") and restarting")
+        return true
+    }
+}
+
 // MARK: - Self-test (no microphone, no menu-bar item)
 
 func runSelfTest(approveTrust: Bool) -> Never {
@@ -747,6 +948,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sessionInput = AudioObjectID(kAudioObjectUnknown)
     private var restartWhenIdle = false
     private var inputChangeWork: DispatchWorkItem?
+    private var updateItem: NSMenuItem!
+    private var availableUpdate: Updates.Release?
+    private var checkingForUpdates = false
+    private var updateTimer: Timer?
+    private let updater = Updater()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         quitOtherCopies()
@@ -770,6 +976,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyItem.isEnabled = false
         let restart = NSMenuItem(title: "Restart Claude session", action: #selector(restartSession), keyEquivalent: "")
         restart.target = self
+        updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateItem.target = self
         let quit = NSMenuItem(title: "Quit ClaudeDictate", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         var items: [NSMenuItem] = [statusLine, resultLine, setupItem, accessItem]
@@ -781,7 +989,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), micItem, copyItem, restart, loginItem, .separator(), quit]
+        items += [.separator(), micItem, copyItem, restart, loginItem, updateItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
 
@@ -794,6 +1002,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setUpLoginItem()
         refreshMicrophones()
         AudioInputs.onDefaultChange { [weak self] in self?.inputChanged() }
+        // A quiet check soon after launch and then once a day; it only changes the menu.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.quietUpdateCheck() }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: true) { [weak self] _ in
+            self?.quietUpdateCheck()
+        }
 
         AVCaptureDevice.requestAccess(for: .audio) { granted in log("microphone access granted: \(granted)") }
         let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -1070,6 +1283,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default:
             break  // Setup is not finished; the next start uses the new microphone anyway.
         }
+    }
+
+    // MARK: Updates
+
+    /// Runs at launch and once a day. A newer release is downloaded and checked
+    /// in the background; the menu then offers "Restart to Update".
+    private func quietUpdateCheck() {
+        guard !checkingForUpdates else { return }
+        Updates.fetchLatest { [weak self] result in
+            guard let self, case .success(let release) = result else { return }
+            self.noteRelease(release)
+        }
+    }
+
+    private func noteRelease(_ release: Updates.Release) {
+        guard Updates.isNewer(release.version, than: Updates.currentVersion) else {
+            availableUpdate = nil
+            showUpdateItem()
+            return
+        }
+        availableUpdate = release
+        log("update available: \(release.version)")
+        if Updater.canInstall && release.dmg != nil {
+            updater.prepare(release) { [weak self] problem in
+                guard let self else { return }
+                self.showUpdateItem()
+                if problem == nil {
+                    self.overlay.show("ClaudeDictate \(release.version) is ready: choose Restart to Update in the menu",
+                                      color: .systemBlue, pulse: false, hideAfter: 5)
+                }
+            }
+        }
+        showUpdateItem()
+    }
+
+    private func showUpdateItem() {
+        updateItem.isEnabled = !checkingForUpdates
+        if checkingForUpdates {
+            updateItem.title = "Checking for updates…"
+        } else if let ready = updater.staged, availableUpdate?.version == ready.version {
+            updateItem.title = "Restart to Update (v\(ready.version))"
+        } else if updater.busy, let release = availableUpdate {
+            updateItem.title = "Downloading v\(release.version)…"
+            updateItem.isEnabled = false
+        } else if let release = availableUpdate {
+            updateItem.title = "Update available: v\(release.version)…"
+        } else {
+            updateItem.title = "Check for Updates…"
+        }
+    }
+
+    @objc private func checkForUpdates() {
+        if let ready = updater.staged, availableUpdate?.version == ready.version {
+            restartToUpdate()
+            return
+        }
+        guard !checkingForUpdates else { return }
+        checkingForUpdates = true
+        showUpdateItem()
+        Updates.fetchLatest { [weak self] result in
+            guard let self else { return }
+            self.checkingForUpdates = false
+            let alert = NSAlert()
+            var page: URL?
+            switch result {
+            case .success(let release):
+                self.noteRelease(release)
+                if self.availableUpdate == nil {
+                    alert.messageText = "ClaudeDictate is up to date"
+                    alert.informativeText = "Version \(Updates.currentVersion) is the newest release."
+                } else if Updater.canInstall && release.dmg != nil {
+                    alert.messageText = "ClaudeDictate \(release.version) is downloading"
+                    alert.informativeText = "When it is ready, the menu shows \"Restart to Update\"."
+                } else {
+                    alert.messageText = "ClaudeDictate \(release.version) is available"
+                    alert.informativeText = "You have version \(Updates.currentVersion). This copy cannot update "
+                        + "itself here, so open the release page, download ClaudeDictate.dmg and follow its "
+                        + "install steps."
+                    alert.addButton(withTitle: "Open Release Page")
+                    alert.addButton(withTitle: "Later")
+                    page = release.page
+                }
+            case .failure(let error):
+                self.showUpdateItem()
+                log("update check failed: \(error.localizedDescription)")
+                alert.messageText = "Could not check for updates"
+                alert.informativeText = error.localizedDescription
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn, let page {
+                NSWorkspace.shared.open(page)
+            }
+        }
+    }
+
+    /// Quits this copy; a small script swaps in the new app and opens it.
+    private func restartToUpdate() {
+        guard updater.install() else {
+            overlay.show("Could not start the update", color: .systemOrange, pulse: false, hideAfter: 3)
+            return
+        }
+        NSApp.terminate(nil)
     }
 
     @objc private func openAccessibility() {

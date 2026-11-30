@@ -57,7 +57,23 @@ uninstalling.
 3. Release Fn. The text appears at your cursor about a second later.
 
 The menu-bar icon shows the state, the last result, "Microphone",
-"Copy last transcript", "Restart Claude session" and "Start at login".
+"Copy last transcript", "Restart Claude session", "Start at login" and
+"Check for Updates…".
+
+Updates: at launch and once a day the app asks GitHub for the newest release.
+When there is a newer one, it downloads `ClaudeDictate.dmg` in the background,
+copies the app out of it, and checks that it is ClaudeDictate, the expected
+version, and correctly signed. The menu then shows "Restart to Update". Choosing
+it quits the app, swaps in the new version, and opens it again. Nothing is
+installed until you choose it. "Check for Updates…" runs the same check on
+demand.
+
+Releases from 0.5.0 on are signed with the same self-signed certificate. So
+macOS keeps the microphone and Accessibility permissions across updates, and the
+app installs an update only if it is signed with that same certificate. Moving
+from 0.4.0 or older to 0.5.0 asks for both permissions once more. If the app
+runs from the disk image or from a folder you cannot write to, it opens the
+release page instead.
 
 To pick the microphone, open "Microphone" in the menu and choose one. Claude
 Code has no microphone setting of its own and records from your Mac's default
@@ -94,8 +110,10 @@ microphone.
   then quit and reopen the app if the line does not change.
 - "Last: no speech captured": look at
   `~/Library/Application Support/ClaudeDictate/helper.log`.
-- After every rebuild the app's signature changes, so macOS asks for the
-  Accessibility permission again.
+- A build from source has an ad-hoc signature, because the signing
+  certificate is not in the repository. Its signature changes on every
+  rebuild, so macOS asks for the Accessibility permission again. It can still
+  update itself to a release, but cannot check the release's certificate.
 
 ## Build
 
