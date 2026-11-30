@@ -10,6 +10,7 @@
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
+import CoreAudio
 import ServiceManagement
 
 // MARK: - Configuration
@@ -463,6 +464,80 @@ final class ClaudeSession {
     }
 }
 
+// MARK: - Microphone choice
+
+/// Claude Code has no setting for the microphone: it records from the Mac's
+/// default input device. So choosing a microphone here changes that default,
+/// exactly like System Settings → Sound → Input does.
+enum AudioInputs {
+    struct Device {
+        let id: AudioObjectID
+        let name: String
+    }
+
+    private static let system = AudioObjectID(kAudioObjectSystemObject)
+
+    private static func address(_ selector: AudioObjectPropertySelector,
+                                _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal)
+        -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    /// Every device that can record, in the order macOS lists them.
+    static func all() -> [Device] {
+        var addr = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.filter(hasInput).map { Device(id: $0, name: name(of: $0)) }
+    }
+
+    private static func hasInput(_ id: AudioObjectID) -> Bool {
+        var addr = address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, raw) == noErr else { return false }
+        let buffers = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return buffers.contains { $0.mNumberChannels > 0 }
+    }
+
+    private static func name(of id: AudioObjectID) -> String {
+        var addr = address(kAudioObjectPropertyName)
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &name) == noErr, let name else {
+            return "Unknown microphone"
+        }
+        return name.takeRetainedValue() as String
+    }
+
+    static func defaultID() -> AudioObjectID {
+        var addr = address(kAudioHardwarePropertyDefaultInputDevice)
+        var id = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        _ = AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &id)
+        return id
+    }
+
+    @discardableResult
+    static func setDefault(_ id: AudioObjectID) -> Bool {
+        var addr = address(kAudioHardwarePropertyDefaultInputDevice)
+        var value = id
+        let status = AudioObjectSetPropertyData(system, &addr, 0, nil, UInt32(MemoryLayout<AudioObjectID>.size), &value)
+        return status == noErr
+    }
+
+    /// Calls `handler` on the main queue when the default input changes, from
+    /// this menu, System Settings, or macOS switching to a headset on its own.
+    static func onDefaultChange(_ handler: @escaping () -> Void) {
+        var addr = address(kAudioHardwarePropertyDefaultInputDevice)
+        AudioObjectAddPropertyListenerBlock(system, &addr, .main) { _, _ in handler() }
+    }
+}
+
 // MARK: - Self-test (no microphone, no menu-bar item)
 
 func runSelfTest(approveTrust: Bool) -> Never {
@@ -648,7 +723,7 @@ func renderCheck(into folder: String) -> Never {
 
 // MARK: - Menu-bar app
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = Overlay()
     private var accessItem: NSMenuItem!
     private let session = ClaudeSession(voiceEnabled: true)
@@ -666,12 +741,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingStart: DispatchWorkItem?
     private var monitors: [Any] = []
     private var trustTimer: Timer?
+    private let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+    private let micMenu = NSMenu()
+    /// The default input when the hidden session last started.
+    private var sessionInput = AudioObjectID(kAudioObjectUnknown)
+    private var restartWhenIdle = false
+    private var inputChangeWork: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         quitOtherCopies()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
+        micMenu.autoenablesItems = false
+        micItem.submenu = micMenu
         statusLine.isEnabled = false
         resultLine.isEnabled = false
         setupItem = NSMenuItem(title: "Finish setup…", action: #selector(showSetupHelp), keyEquivalent: "")
@@ -697,7 +781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), copyItem, restart, loginItem, .separator(), quit]
+        items += [.separator(), micItem, copyItem, restart, loginItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
 
@@ -708,6 +792,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.overlay.show(message, color: .systemOrange, pulse: false, hideAfter: 4)
         }
         setUpLoginItem()
+        refreshMicrophones()
+        AudioInputs.onDefaultChange { [weak self] in self?.inputChanged() }
 
         AVCaptureDevice.requestAccess(for: .audio) { granted in log("microphone access granted: \(granted)") }
         let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -815,6 +901,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var needsSetup = false
         switch state {
         case .starting:
+            sessionInput = AudioInputs.defaultID()
             (symbol, text) = ("hourglass", "Starting Claude Code…")
         case .ready:
             (symbol, text) = hotKeyRegistered
@@ -847,6 +934,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .transcribing:
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
         case .ready:
+            if restartWhenIdle {
+                restartWhenIdle = false
+                if AudioInputs.defaultID() != sessionInput {
+                    log("microphone changed while busy; restarting Claude session")
+                    DispatchQueue.main.async { self.session.start() }
+                }
+            }
             // After a dictation, deliver() already showed the result or hid the indicator.
             if !shownReadyHint {
                 shownReadyHint = true
@@ -911,6 +1005,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let data = item.data(forType: type) { copy.setData(data, forType: type) }
             }
             return copy
+        }
+    }
+
+    // MARK: Microphone
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshMicrophones()
+    }
+
+    /// Lists the microphones each time the menu opens, so plugged-in devices show up.
+    private func refreshMicrophones() {
+        let devices = AudioInputs.all()
+        let current = AudioInputs.defaultID()
+        micMenu.removeAllItems()
+        if devices.isEmpty {
+            let none = NSMenuItem(title: "No microphones found", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            micMenu.addItem(none)
+        }
+        for device in devices {
+            let item = NSMenuItem(title: device.name, action: #selector(chooseMicrophone(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = Int(device.id)
+            item.state = device.id == current ? .on : .off
+            micMenu.addItem(item)
+        }
+        micMenu.addItem(.separator())
+        let note = NSMenuItem(title: "This also changes your Mac's sound input", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        micMenu.addItem(note)
+        let name = devices.first { $0.id == current }?.name
+        micItem.title = name.map { "Microphone: \($0)" } ?? "Microphone"
+    }
+
+    @objc private func chooseMicrophone(_ sender: NSMenuItem) {
+        let id = AudioObjectID(sender.tag)
+        guard id != AudioInputs.defaultID() else { return }
+        if !AudioInputs.setDefault(id) {
+            log("could not switch microphone")
+            overlay.show("Could not switch to \(sender.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
+        }
+        // inputChanged() runs through the change listener and restarts the session.
+    }
+
+    /// Claude Code may keep using the microphone it started with, so the hidden
+    /// session restarts on the new one. Changes often come in bursts, hence the delay.
+    private func inputChanged() {
+        refreshMicrophones()
+        inputChangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.applyInputChange() }
+        inputChangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func applyInputChange() {
+        guard AudioInputs.defaultID() != sessionInput else { return }
+        switch session.state {
+        case .ready, .failed:
+            log("microphone changed; restarting Claude session")
+            session.start()
+        case .starting, .recording, .transcribing:
+            restartWhenIdle = true
+        default:
+            break  // Setup is not finished; the next start uses the new microphone anyway.
         }
     }
 

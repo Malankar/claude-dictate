@@ -11,7 +11,7 @@ cp Info.plist "$app/Contents/Info.plist"
 cp icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift \
-    -framework AppKit -framework AVFoundation -framework Carbon -framework ServiceManagement \
+    -framework AppKit -framework AVFoundation -framework Carbon -framework CoreAudio -framework ServiceManagement \
     -o "build/$arch" 2>&1 | grep -v "libswiftCompatibilityPacks" || true
 done
 lipo -create build/arm64 build/x86_64 -output "$app/Contents/MacOS/ClaudeDictate"

@@ -56,8 +56,14 @@ uninstalling.
 2. Hold Fn. Wait for the red "Recording…" pill, then speak.
 3. Release Fn. The text appears at your cursor about a second later.
 
-The menu-bar icon shows the state, the last result, "Copy last transcript",
-"Restart Claude session" and "Start at login".
+The menu-bar icon shows the state, the last result, "Microphone",
+"Copy last transcript", "Restart Claude session" and "Start at login".
+
+To pick the microphone, open "Microphone" in the menu and choose one. Claude
+Code has no microphone setting of its own and records from your Mac's default
+input. So this changes that default, the same as System Settings → Sound →
+Input. The hidden Claude session restarts for a few seconds to pick up the new
+microphone.
 
 ## Good to know
 
