@@ -19,8 +19,10 @@ rm build/arm64 build/x86_64
 # Ad-hoc signature: macOS needs one to remember microphone and Accessibility grants.
 codesign --force --sign - "$app"
 
-# Disk image: the app next to a shortcut to /Applications, so users drag one onto the other.
-dmg="dist/ClaudeDictate-$version.dmg"
+# Disk image: the app next to a shortcut to /Applications, so users drag one
+# onto the other. The file name has no version, so the README can link to
+# https://github.com/Malankar/claude-dictate/releases/latest/download/ClaudeDictate.dmg
+dmg="dist/ClaudeDictate.dmg"
 mkdir -p build/dmg
 ditto "$app" build/dmg/ClaudeDictate.app
 ln -s /Applications build/dmg/Applications

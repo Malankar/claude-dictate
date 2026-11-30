@@ -36,19 +36,19 @@ ClaudeDictate checks the first three at launch and tells you what is missing.
 
 ## Install
 
-1. Download `ClaudeDictate-<version>.dmg` from the
-   [Releases page](https://github.com/Malankar/claude-dictate/releases), open
-   it, and drag ClaudeDictate onto the Applications folder next to it. Then
-   eject the disk image.
-2. Open it. The app is not notarised, so macOS blocks the first launch. Open
-   System Settings → Privacy & Security and choose "Open Anyway".
-3. Allow the microphone when asked.
-4. Allow ClaudeDictate under System Settings → Privacy & Security →
-   Accessibility. It needs this to see the Fn key and to paste for you.
-5. On the first run, Claude Code asks whether to trust the folder it runs in.
-   ClaudeDictate uses its own empty folder and shows an "Approve" dialog for it.
+1. [**Download ClaudeDictate.dmg**](https://github.com/Malankar/claude-dictate/releases/latest/download/ClaudeDictate.dmg),
+   open it, and drag ClaudeDictate into Applications.
+2. The app is not signed with an Apple Developer certificate, so run this once
+   in Terminal before opening it:
 
-When the menu-bar line reads "Ready: hold Fn to dictate", it is set up.
+   ```sh
+   xattr -d com.apple.quarantine /Applications/ClaudeDictate.app
+   ```
+
+3. Open ClaudeDictate, then allow the microphone and Accessibility.
+
+See [docs/INSTALL.md](docs/INSTALL.md) for the no-Terminal way, upgrading and
+uninstalling.
 
 ## Use
 
@@ -100,7 +100,7 @@ Needs the Xcode Command Line Tools.
 ```
 
 This produces `build/ClaudeDictate.app` (Apple silicon and Intel) and
-`dist/ClaudeDictate-<version>.dmg`.
+`dist/ClaudeDictate.dmg`.
 
 The icon is drawn by `icon/make_icon.swift`. To change it, edit that file and
 regenerate `icon/AppIcon.icns`:
