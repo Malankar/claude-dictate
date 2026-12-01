@@ -56,9 +56,23 @@ uninstalling.
 2. Hold Fn. Wait for the red "Recording…" pill, then speak.
 3. Release Fn. The text appears at your cursor about a second later.
 
-The menu-bar icon shows the state, the last result, "Microphone",
-"Copy last transcript", "Restart Claude session", "Start at login" and
-"Check for Updates…".
+For long dictations, use hands-free mode: double-tap Fn, speak as long as you
+like, then tap Fn once to stop. Hands-free recordings stop by themselves after
+5 minutes; the pill counts down the last 30 seconds.
+
+If no text box has focus (for example Finder is in front), the text is not
+pasted. It stays on the clipboard instead, and the pill says "No text box.
+Copied, press ⌘V to paste".
+
+The menu-bar icon shows the state, the last result, "Dictation key",
+"Hands-free key", "Microphone", "Copy last transcript", "Restart Claude
+session", "Start at login" and "Check for Updates…".
+
+To change keys, open "Dictation key" and choose Fn, Right ⌥ or Right ⌘. That key
+is held to talk and double-tapped for hands-free. "Hands-free key" is optional
+(off by default): one tap of that key starts hands-free mode, the next tap
+stops it. Each is a modifier key pressed on its own, so it never types anything
+into your app.
 
 Updates: at launch and once a day the app asks GitHub for the newest release.
 When there is a newer one, it downloads `ClaudeDictate.dmg` in the background,
@@ -83,8 +97,10 @@ microphone.
 
 ## Good to know
 
-- Combinations such as Fn+Arrow do not start a dictation. Fn must be held on
-  its own for 0.2 seconds.
+- Combinations such as Fn+Arrow or ⌘+C do not start a dictation. The key must
+  be held on its own for 0.2 seconds.
+- A recording shorter than 0.7 seconds counts as an accidental tap. It is
+  thrown away, and the app is ready again in about a second.
 - Phrases under three words take about 3 seconds longer, because Claude Code
   only auto-submits three words or more.
 - A recording stops by itself after 60 seconds of silence or 10 minutes.
@@ -98,7 +114,8 @@ microphone.
   reply with text; it could not read files or run commands.
 - The transcript is marked as transient on the clipboard, so clipboard
   managers that respect that marker do not keep it.
-- The app sees key presses only to notice Fn. It does not record or store them.
+- The app sees key presses only to notice the dictation keys. It does not
+  record or store them.
 - It depends on Claude Code's keys and screen text, so a Claude Code update can
   break it.
 - This uses Claude Code in a way Anthropic does not document. Check the terms

@@ -1,8 +1,9 @@
 // ClaudeDictate: a menu-bar helper for push-to-talk dictation.
 //
 // It keeps one unmodified `claude` (Claude Code) session alive in a hidden
-// pseudo-terminal with voice dictation in tap mode. Holding the Fn key
-// sends Space (start recording); releasing it sends Space again (stop). Claude
+// pseudo-terminal with voice dictation in tap mode. Holding the dictation key
+// (Fn by default) sends Space (start recording); releasing it sends Space again
+// (stop). A double-tap starts hands-free mode, stopped by the next tap. Claude
 // Code submits the transcript, a UserPromptSubmit hook saves it to a file and
 // blocks the prompt (so the model is never called), and this helper pastes the
 // text at the cursor of whichever app is in front.
@@ -15,11 +16,90 @@ import ServiceManagement
 
 // MARK: - Configuration
 
-/// The push-to-talk key is Fn (Globe), held on its own.
-let hotKeyLabel = "Fn"
-/// Fn must be held alone this long before recording starts, so that
-/// combinations such as Fn+Arrow or Fn+F5 do not start a dictation.
+/// A key that can start a dictation. Each is a modifier key pressed on its
+/// own, which types nothing, so the app never has to block a key press.
+enum DictationKey: String, CaseIterable {
+    case fn
+    case rightOption
+    case rightCommand
+
+    var label: String {
+        switch self {
+        case .fn: return "Fn"
+        case .rightOption: return "Right ⌥"
+        case .rightCommand: return "Right ⌘"
+        }
+    }
+
+    var keyCode: UInt16 {
+        switch self {
+        case .fn: return UInt16(kVK_Function)
+        case .rightOption: return UInt16(kVK_RightOption)
+        case .rightCommand: return UInt16(kVK_RightCommand)
+        }
+    }
+
+    /// The modifier flag this key sets.
+    var flag: NSEvent.ModifierFlags {
+        switch self {
+        case .fn: return .function
+        case .rightOption: return .option
+        case .rightCommand: return .command
+        }
+    }
+
+    /// Whether this exact key is down. The right-hand keys are told apart from
+    /// the left-hand ones by the device-dependent bits of the flags
+    /// (NX_DEVICERALTKEYMASK and NX_DEVICERCMDKEYMASK in IOLLEvent.h).
+    func isDown(_ flags: NSEvent.ModifierFlags) -> Bool {
+        switch self {
+        case .fn: return flags.contains(.function)
+        case .rightOption: return flags.rawValue & 0x40 != 0
+        case .rightCommand: return flags.rawValue & 0x10 != 0
+        }
+    }
+
+    /// Whether the left-hand key of the same kind is also down
+    /// (NX_DEVICELALTKEYMASK and NX_DEVICELCMDKEYMASK).
+    func otherSideDown(_ flags: NSEvent.ModifierFlags) -> Bool {
+        switch self {
+        case .fn: return false
+        case .rightOption: return flags.rawValue & 0x20 != 0
+        case .rightCommand: return flags.rawValue & 0x08 != 0
+        }
+    }
+}
+
+/// The user's key choices, kept in UserDefaults.
+enum Settings {
+    /// Hold to talk; double-tap for hands-free.
+    static var dictationKey: DictationKey {
+        get { UserDefaults.standard.string(forKey: "dictationKey").flatMap(DictationKey.init) ?? .fn }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "dictationKey") }
+    }
+
+    /// Optional: one tap starts or stops hands-free. Nil means off.
+    static var handsFreeKey: DictationKey? {
+        get {
+            let key = UserDefaults.standard.string(forKey: "handsFreeKey").flatMap(DictationKey.init)
+            return key == dictationKey ? nil : key
+        }
+        set { UserDefaults.standard.set(newValue?.rawValue, forKey: "handsFreeKey") }
+    }
+}
+
+var hotKeyLabel: String { Settings.dictationKey.label }
+/// The key must be held alone this long before recording starts, so that
+/// combinations such as Fn+Arrow or ⌘+C do not start a dictation.
 let fnHoldDelay: TimeInterval = 0.2
+/// A press shorter than this, with no other key, counts as a tap.
+let tapMaxDuration: TimeInterval = 0.3
+/// Two taps of the dictation key within this time start hands-free mode.
+let doubleTapWindow: TimeInterval = 0.5
+/// Recordings shorter than this are treated as accidental and cancelled.
+let minRecording: TimeInterval = 0.7
+/// Hands-free recordings stop on their own after this long.
+let handsFreeLimit: TimeInterval = 5 * 60
 
 let fm = FileManager.default
 let dataDir: URL = {
@@ -57,6 +137,8 @@ enum SessionState: Equatable {
     case ready
     case recording
     case transcribing
+    /// A recording too short to keep is being stopped and thrown away.
+    case cancelling
     case failed(String)
 }
 
@@ -89,6 +171,11 @@ final class ClaudeSession {
     private var reachedReady = false
     private var stopping = false
     private var recordingStartedAt = Date()
+    /// When the stop key was sent. A transcript file written before this
+    /// belongs to an earlier, cancelled dictation and is ignored.
+    private var stopSentAt = Date.distantPast
+    /// A start asked for while a short recording was still being cancelled.
+    private var startQueued = false
 
     private static let ansi = try! NSRegularExpression(
         pattern: "\u{1B}\\[[0-9;?<>=]*[ -/]*[@-~]|\u{1B}\\][^\u{07}\u{1B}]*(?:\u{07}|\u{1B}\\\\)|\u{1B}[()][0-9A-B]|\u{1B}[=>78]")
@@ -375,30 +462,116 @@ final class ClaudeSession {
 
     // MARK: Dictation
 
+    /// Whether a recording can start now, or will start as soon as a short
+    /// recording has finished cancelling.
+    var canBegin: Bool { state == .ready || state == .cancelling }
+
     /// Hotkey pressed: clear the prompt and tap Space to start recording.
     func beginRecording() {
-        if state == .stopped || state != .ready {
+        if state == .cancelling {
+            startQueued = true
+            return
+        }
+        guard state == .ready else {
             if state == .stopped { start() }
             return
         }
+        startRecording()
+    }
+
+    private func startRecording() {
         try? fm.removeItem(at: transcriptURL)
         write("\u{15}")
         state = .recording
+        // Space goes out after 0.1 s, so that is when the recording really starts.
+        recordingStartedAt = Date().addingTimeInterval(0.1)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            self.recordingStartedAt = Date()
             self.write(" ")
+        }
+        watchForSelfStop()
+    }
+
+    /// Claude Code stops a recording by itself after a minute of silence or
+    /// ten minutes, and submits what it heard. If that transcript turns up
+    /// while we still think we are recording, take it and go back to ready, so
+    /// the next key press does not start a new recording by mistake.
+    private func watchForSelfStop() {
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self, self.state == .recording else {
+                timer.invalidate()
+                return
+            }
+            guard fm.fileExists(atPath: transcriptURL.path) else { return }
+            timer.invalidate()
+            log("Claude Code stopped the recording by itself")
+            self.stopSentAt = self.recordingStartedAt
+            self.state = .transcribing
+            self.awaitTranscript(enterFallback: nil, timeout: 3)
         }
     }
 
     /// Hotkey released: tap Space again to stop, then wait for the transcript.
-    func endRecording() {
-        guard state == .recording else { return }
+    /// A recording shorter than `minRecording` is an accidental tap: it is
+    /// cancelled, so the app is ready again in about a second.
+    /// Returns false when the recording was cancelled as too short.
+    @discardableResult
+    func endRecording() -> Bool {
+        if state == .cancelling && startQueued {
+            // Released before the queued start even began.
+            startQueued = false
+            return false
+        }
+        guard state == .recording else { return true }
+        let length = Date().timeIntervalSince(recordingStartedAt)
+        if length < minRecording {
+            cancelRecording()
+            return false
+        }
         state = .transcribing
-        // Two taps closer than half a second might not register as start and stop.
+        // Long dictations take longer to transcribe, so the waits grow with the length.
+        let timeout = min(60, 8 + length / 10)
+        let enterFallback = min(15, 3 + length / 20)
+        sendStop {
+            self.awaitTranscript(enterFallback: enterFallback, timeout: timeout)
+        }
+        return true
+    }
+
+    /// Stops the recording and throws it away.
+    func cancelRecording() {
+        if state == .cancelling { startQueued = false }
+        guard state == .recording else { return }
+        log("recording too short; cancelling")
+        state = .cancelling
+        sendStop {
+            // Claude Code drops a near-silent recording at once, but ignores a new
+            // start that comes sooner than about a second after the stop.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                self.write("\u{15}\u{15}\u{15}")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                guard self.state == .cancelling else { return }
+                self.write("\u{15}\u{15}\u{15}")
+                try? fm.removeItem(at: transcriptURL)
+                if self.startQueued {
+                    self.startQueued = false
+                    self.startRecording()
+                } else {
+                    self.state = .ready
+                }
+            }
+        }
+    }
+
+    /// Taps Space to stop recording. Two taps closer than half a second might
+    /// not register as start and stop, so the stop waits for that if needed.
+    private func sendStop(then next: @escaping () -> Void) {
         let wait = max(0.15, 0.6 - Date().timeIntervalSince(recordingStartedAt))
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
             self.write(" ")
-            self.awaitTranscript(enterFallback: 3, timeout: 8)
+            self.stopSentAt = Date()
+            next()
         }
     }
 
@@ -411,6 +584,7 @@ final class ClaudeSession {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.write(text) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             self.write("\r")
+            self.stopSentAt = Date()
             self.awaitTranscript(enterFallback: nil, timeout: 10)
         }
     }
@@ -425,7 +599,12 @@ final class ClaudeSession {
                 return
             }
             let elapsed = Date().timeIntervalSince(started)
-            if let data = try? Data(contentsOf: transcriptURL) {
+            if let written = (try? fm.attributesOfItem(atPath: transcriptURL.path))?[.modificationDate] as? Date,
+               written < self.stopSentAt.addingTimeInterval(-0.05) {
+                // Written before this dictation stopped: left over from a cancelled one.
+                log("ignoring a transcript from an earlier dictation")
+                try? fm.removeItem(at: transcriptURL)
+            } else if let data = try? Data(contentsOf: transcriptURL) {
                 timer.invalidate()
                 try? fm.removeItem(at: transcriptURL)
                 let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -800,6 +979,54 @@ func runSelfTest(approveTrust: Bool) -> Never {
     exit(1)
 }
 
+// MARK: - Focus check
+
+enum Focus {
+    /// Roles that are never a place to type.
+    private static let notText: Set<String> = [
+        "AXList", "AXOutline", "AXTable", "AXBrowser", "AXImage", "AXButton", "AXCheckBox",
+        "AXRadioButton", "AXMenuItem", "AXMenuBar", "AXMenuBarItem", "AXWebArea", "AXSlider",
+        "AXPopUpButton", "AXTabGroup", "AXDockItem",
+    ]
+
+    /// The focused element of the app in front. The system-wide query fails
+    /// with kAXErrorCannotComplete on some Macs, so the app's own element is asked.
+    static func focusedRole() -> (role: String?, editable: Bool, nothingFocused: Bool) {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return (nil, false, false) }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+        if result == .noValue { return (nil, false, true) }
+        guard result == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return (nil, false, false)
+        }
+        let element = value as! AXUIElement
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
+        var settable: DarwinBoolean = false
+        let editable = AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable)
+            == .success && settable.boolValue
+        return (role as? String, editable, false)
+    }
+
+    /// True only when macOS says for sure that no text box has focus: the
+    /// focused element is a list, button, web page and the like and takes no
+    /// text, or Finder is in front with no text field. When unsure, this is
+    /// false, so the text is pasted as usual.
+    static func surelyNoTextBox() -> Bool {
+        let focus = focusedRole()
+        if focus.editable { return false }
+        // Some terminals and Electron apps report no focus even while you type
+        // in them, so "nothing focused" and odd roles are only trusted in Finder.
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" {
+            return focus.nothingFocused || focus.role != "AXTextField" && focus.role != "AXTextArea"
+                && focus.role != nil
+        }
+        guard let role = focus.role else { return false }
+        return notText.contains(role)
+    }
+}
+
 // MARK: - On-screen indicator
 
 /// A small pill near the bottom of the screen that shows what the helper is
@@ -947,8 +1174,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var copyItem: NSMenuItem!
     private var lastTranscript = ""
     private var hotKeyRegistered = false
-    private var fnDown = false
+    private enum Mode { case idle, holding, handsFree }
+    private var mode = Mode.idle
+    /// The dictation key that is down now, when it went down, and whether
+    /// another key was used with it.
+    private var heldKey: DictationKey?
+    private var heldSince = Date()
+    private var heldDirty = false
+    /// The press already did its job (for example it stopped hands-free mode),
+    /// so its release must do nothing.
+    private var swallowRelease = false
+    private var lastTapAt = Date.distantPast
+    private var handsFreeLabel = ""
+    private var handsFreeStartedAt = Date()
+    private var handsFreeTimer: Timer?
     private var pendingStart: DispatchWorkItem?
+    private let keyItem = NSMenuItem(title: "Dictation key", action: nil, keyEquivalent: "")
+    private let keyMenu = NSMenu()
+    private let handsFreeItem = NSMenuItem(title: "Hands-free key", action: nil, keyEquivalent: "")
+    private let handsFreeMenu = NSMenu()
     private var monitors: [Any] = []
     private var trustTimer: Timer?
     private let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
@@ -971,6 +1215,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         micMenu.autoenablesItems = false
         micItem.submenu = micMenu
+        keyMenu.autoenablesItems = false
+        keyItem.submenu = keyMenu
+        handsFreeMenu.autoenablesItems = false
+        handsFreeItem.submenu = handsFreeMenu
+        refreshKeyMenus()
         statusLine.isEnabled = false
         resultLine.isEnabled = false
         setupItem = NSMenuItem(title: "Finish setup…", action: #selector(showSetupHelp), keyEquivalent: "")
@@ -998,7 +1247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), micItem, copyItem, restart, loginItem, updateItem, .separator(), quit]
+        items += [.separator(), keyItem, handsFreeItem, micItem, copyItem, restart, loginItem, updateItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
 
@@ -1053,61 +1302,163 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// monitors, and macOS delivers those only to apps with Accessibility access.
     private func registerHotKey() {
         if AXIsProcessTrusted() {
-            installFnMonitors()
+            installKeyMonitors()
             return
         }
-        log("waiting for Accessibility access before watching the Fn key")
+        log("waiting for Accessibility access before watching the dictation keys")
         trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
             guard AXIsProcessTrusted() else { return }
             timer.invalidate()
-            self?.installFnMonitors()
+            self?.installKeyMonitors()
         }
     }
 
-    private func installFnMonitors() {
+    private func installKeyMonitors() {
         let flags = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.flagsChanged(event)
         }
-        // Any other key pressed while Fn is down means a shortcut, not a dictation.
+        // Any other key pressed while a dictation key is down means a shortcut, not a dictation.
         let keys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
-            self?.cancelPendingStart()
+            self?.otherKeyUsed()
         }
         monitors = [flags, keys].compactMap { $0 }
         hotKeyRegistered = monitors.count == 2
-        log("Fn key monitors installed: \(hotKeyRegistered)")
+        log("key monitors installed: \(hotKeyRegistered)")
         shownReadyHint = false
         render(session.state)
     }
 
+    /// Fn, Right Option and Right Command all arrive as flagsChanged events.
     private func flagsChanged(_ event: NSEvent) {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let down = modifiers.contains(.function)
-        let alone = modifiers.subtracting([.function, .capsLock, .numericPad]).isEmpty
-        if down && !fnDown && alone && event.keyCode == UInt16(kVK_Function) {
-            fnDown = true
-            let start = DispatchWorkItem { [weak self] in self?.hotKeyStart() }
-            pendingStart = start
-            DispatchQueue.main.asyncAfter(deadline: .now() + fnHoldDelay, execute: start)
-        } else if !down && fnDown {
-            fnDown = false
-            cancelPendingStart()
+        let flags = event.modifierFlags
+        let modifiers = flags.intersection(.deviceIndependentFlagsMask)
+        if let key = heldKey {
+            if !key.isDown(flags) {
+                keyReleased(key)
+            } else if !modifiers.subtracting([key.flag, .capsLock, .numericPad]).isEmpty || key.otherSideDown(flags) {
+                otherKeyUsed()
+            }
+            return
+        }
+        let watched = [Settings.dictationKey] + [Settings.handsFreeKey].compactMap { $0 }
+        guard let key = watched.first(where: { event.keyCode == $0.keyCode && $0.isDown(flags) }) else { return }
+        let alone = modifiers.subtracting([key.flag, .capsLock, .numericPad]).isEmpty && !key.otherSideDown(flags)
+        guard alone else { return }
+        keyPressed(key)
+    }
+
+    private func keyPressed(_ key: DictationKey) {
+        heldKey = key
+        heldSince = Date()
+        heldDirty = false
+        swallowRelease = false
+        // In hands-free mode, pressing either key stops the recording.
+        if mode == .handsFree {
+            swallowRelease = true
+            stopHandsFree()
+            return
+        }
+        // The hands-free key acts on release, so ⌘+C and the like never start anything.
+        guard key == Settings.dictationKey else { return }
+        if Date().timeIntervalSince(lastTapAt) < doubleTapWindow {
+            lastTapAt = .distantPast
+            swallowRelease = true
+            startHandsFree(key)
+            return
+        }
+        let start = DispatchWorkItem { [weak self] in self?.startHolding() }
+        pendingStart = start
+        DispatchQueue.main.asyncAfter(deadline: .now() + fnHoldDelay, execute: start)
+    }
+
+    private func keyReleased(_ key: DictationKey) {
+        heldKey = nil
+        cancelPendingStart()
+        if swallowRelease {
+            swallowRelease = false
+            return
+        }
+        let tap = !heldDirty && Date().timeIntervalSince(heldSince) < tapMaxDuration
+        if key != Settings.dictationKey {
+            if tap { startHandsFree(key) }
+            return
+        }
+        if mode == .holding {
+            mode = .idle
             session.endRecording()
-        } else if fnDown && !alone {
-            cancelPendingStart()
+        }
+        if tap { lastTapAt = Date() }
+    }
+
+    /// Another key was pressed while a dictation key is held: that is a
+    /// shortcut, not a dictation.
+    private func otherKeyUsed() {
+        guard heldKey != nil else { return }
+        heldDirty = true
+        cancelPendingStart()
+        if mode == .holding, session.state == .recording, Date().timeIntervalSince(heldSince) < 1.2 {
+            mode = .idle
+            swallowRelease = true
+            session.cancelRecording()
         }
     }
 
-    private func hotKeyStart() {
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .denied {
-            overlay.show("Microphone is off. Allow ClaudeDictate in Privacy & Security", color: .systemOrange,
-                         pulse: false, hideAfter: 3.5)
-            resultLine.title = "Last: microphone access is off"
+    /// False, with a message, when the microphone is blocked.
+    private func microphoneAllowed() -> Bool {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .denied else { return true }
+        overlay.show("Microphone is off. Allow ClaudeDictate in Privacy & Security", color: .systemOrange,
+                     pulse: false, hideAfter: 3.5)
+        resultLine.title = "Last: microphone access is off"
+        return false
+    }
+
+    private func startHolding() {
+        pendingStart = nil
+        guard microphoneAllowed() else { return }
+        guard session.canBegin else {
+            overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
+            session.beginRecording()  // Restarts a stopped session.
             return
         }
-        if session.state != .ready {
+        mode = .holding
+        session.beginRecording()
+    }
+
+    private func startHandsFree(_ key: DictationKey) {
+        guard microphoneAllowed() else { return }
+        guard session.canBegin else {
             overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
+            session.beginRecording()  // Restarts a stopped session.
+            return
+        }
+        mode = .handsFree
+        handsFreeLabel = key.label
+        handsFreeStartedAt = Date()
+        handsFreeTimer?.invalidate()
+        handsFreeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.handsFreeTick()
         }
         session.beginRecording()
+    }
+
+    private func stopHandsFree() {
+        handsFreeTimer?.invalidate()
+        handsFreeTimer = nil
+        mode = .idle
+        session.endRecording()
+    }
+
+    /// Counts down the last 30 seconds in the pill, then stops the recording.
+    private func handsFreeTick() {
+        guard mode == .handsFree else { return }
+        let left = handsFreeLimit - Date().timeIntervalSince(handsFreeStartedAt)
+        if left <= 0 {
+            log("hands-free limit reached; stopping")
+            stopHandsFree()
+        } else if left <= 30, session.state == .recording {
+            overlay.show("Hands-free: tap \(handsFreeLabel) to stop (\(Int(left.rounded(.up)))s left)",
+                         color: .systemRed, pulse: true)
+        }
     }
 
     private func cancelPendingStart() {
@@ -1116,6 +1467,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: Menu and status
+
+    private var recordingText: String {
+        mode == .handsFree
+            ? "Hands-free: tap \(handsFreeLabel) to stop"
+            : "Recording… release \(hotKeyLabel) to stop"
+    }
 
     private func render(_ state: SessionState) {
         let symbol: String
@@ -1127,12 +1484,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             (symbol, text) = ("hourglass", "Starting Claude Code…")
         case .ready:
             (symbol, text) = hotKeyRegistered
-                ? ("mic", "Ready: hold \(hotKeyLabel) to dictate")
+                ? ("mic", "Ready: hold \(hotKeyLabel) to dictate, double-tap for hands-free")
                 : ("exclamationmark.triangle", "Allow ClaudeDictate under Accessibility to enable the \(hotKeyLabel) key")
         case .recording:
-            (symbol, text) = ("mic.fill", "Recording… release \(hotKeyLabel) to stop")
+            (symbol, text) = ("mic.fill", recordingText)
         case .transcribing:
             (symbol, text) = ("ellipsis.circle", "Transcribing…")
+        case .cancelling:
+            (symbol, text) = ("mic", "Recording too short")
         case .needsTrust:
             (symbol, text, needsSetup) = ("exclamationmark.triangle", "One-time setup needed", true)
         case .notInstalled:
@@ -1150,11 +1509,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.image = statusImage(symbol, recording: state == .recording, description: text)
             button.toolTip = "ClaudeDictate: \(text)"
         }
+        // Hands-free and hold modes end when the session leaves recording.
+        if state != .recording && state != .cancelling && mode != .idle {
+            mode = .idle
+            handsFreeTimer?.invalidate()
+            handsFreeTimer = nil
+        }
         switch state {
         case .recording:
-            overlay.show("Recording… release \(hotKeyLabel) to stop", color: .systemRed, pulse: true)
+            overlay.show(recordingText, color: .systemRed, pulse: true)
         case .transcribing:
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
+        case .cancelling:
+            overlay.show("Too short. Hold \(hotKeyLabel) to talk, or double-tap for hands-free",
+                         color: .systemGray, pulse: false, hideAfter: 2.5)
         case .ready:
             if restartWhenIdle {
                 restartWhenIdle = false
@@ -1203,6 +1571,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.show("Copied. Press Command+V to paste", color: .systemGreen, pulse: false, hideAfter: 2.5)
             return
         }
+        if Focus.surelyNoTextBox() {
+            // Nowhere to paste: leave the text on the clipboard as a normal copy.
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            resultLine.title = "Last: no text box, copied \(text.count) characters"
+            overlay.show("No text box. Copied, press ⌘V to paste", color: .systemGreen, pulse: false, hideAfter: 4)
+            return
+        }
         overlay.hide()
         let ours = pasteboard.changeCount
         let source = CGEventSource(stateID: .combinedSessionState)
@@ -1228,6 +1604,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return copy
         }
+    }
+
+    // MARK: Keys
+
+    /// Rebuilds the two key menus. A key used by one menu is greyed out in the other.
+    private func refreshKeyMenus() {
+        let dictation = Settings.dictationKey
+        let handsFree = Settings.handsFreeKey
+        keyMenu.removeAllItems()
+        for key in DictationKey.allCases {
+            let item = NSMenuItem(title: key.label, action: #selector(chooseDictationKey(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = key.rawValue
+            item.state = key == dictation ? .on : .off
+            item.isEnabled = key != handsFree
+            keyMenu.addItem(item)
+        }
+        keyMenu.addItem(.separator())
+        for line in ["Hold to talk", "Double-tap for hands-free, tap again to stop"] {
+            let note = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            keyMenu.addItem(note)
+        }
+        keyItem.title = "Dictation key: \(dictation.label)"
+
+        handsFreeMenu.removeAllItems()
+        let off = NSMenuItem(title: "Off", action: #selector(chooseHandsFreeKey(_:)), keyEquivalent: "")
+        off.target = self
+        off.state = handsFree == nil ? .on : .off
+        handsFreeMenu.addItem(off)
+        for key in DictationKey.allCases {
+            let item = NSMenuItem(title: key.label, action: #selector(chooseHandsFreeKey(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = key.rawValue
+            item.state = key == handsFree ? .on : .off
+            item.isEnabled = key != dictation
+            handsFreeMenu.addItem(item)
+        }
+        handsFreeMenu.addItem(.separator())
+        let note = NSMenuItem(title: "Tap once to start, tap again to stop", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        handsFreeMenu.addItem(note)
+        handsFreeItem.title = "Hands-free key: \(handsFree?.label ?? "Off")"
+    }
+
+    @objc private func chooseDictationKey(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let key = DictationKey(rawValue: raw) else { return }
+        Settings.dictationKey = key
+        log("dictation key: \(key.rawValue)")
+        refreshKeyMenus()
+        render(session.state)
+    }
+
+    @objc private func chooseHandsFreeKey(_ sender: NSMenuItem) {
+        let key = (sender.representedObject as? String).flatMap(DictationKey.init)
+        Settings.handsFreeKey = key
+        log("hands-free key: \(key?.rawValue ?? "off")")
+        refreshKeyMenus()
     }
 
     // MARK: Microphone
@@ -1287,7 +1721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .ready, .failed:
             log("microphone changed; restarting Claude session")
             session.start()
-        case .starting, .recording, .transcribing:
+        case .starting, .recording, .transcribing, .cancelling:
             restartWhenIdle = true
         default:
             break  // Setup is not finished; the next start uses the new microphone anyway.
