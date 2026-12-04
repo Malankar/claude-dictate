@@ -65,8 +65,9 @@ pasted. It stays on the clipboard instead, and the pill says "No text box.
 Copied, press ⌘V to paste".
 
 The menu-bar icon shows the state, the last result, "Dictation key",
-"Hands-free key", "Microphone", "Copy last transcript", "Restart Claude
-session", "Start at login" and "Check for Updates…".
+"Hands-free key", "Microphone", "Copy last transcript", "Start at login" and
+"Check for Updates…". If the hidden Claude session fails to start, a "Try Again"
+item appears under the status line.
 
 To change keys, open "Dictation key" and choose Fn, Right ⌥ or Right ⌘. That key
 is held to talk and double-tapped for hands-free. "Hands-free key" is optional

@@ -1168,6 +1168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusLine = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let resultLine = NSMenuItem(title: "No dictation yet", action: nil, keyEquivalent: "")
     private var setupItem: NSMenuItem!
+    private var retryItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var shownReadyHint = false
     private var alertedFor: SessionState?
@@ -1232,13 +1233,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyItem = NSMenuItem(title: "Copy last transcript", action: #selector(copyLast), keyEquivalent: "")
         copyItem.target = self
         copyItem.isEnabled = false
-        let restart = NSMenuItem(title: "Restart Claude session", action: #selector(restartSession), keyEquivalent: "")
-        restart.target = self
+        // The session restarts itself after a crash or a microphone change, so this
+        // only shows when it failed to start and nothing will retry on its own.
+        retryItem = NSMenuItem(title: "Try Again", action: #selector(restartSession), keyEquivalent: "")
+        retryItem.target = self
+        retryItem.isHidden = true
         updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         updateItem.target = self
         let quit = NSMenuItem(title: "Quit ClaudeDictate", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
-        var items: [NSMenuItem] = [statusLine, resultLine, setupItem, accessItem]
+        var items: [NSMenuItem] = [statusLine, resultLine, setupItem, retryItem, accessItem]
         // With these Globe key settings, macOS also reacts when Fn is released.
         let fnUsage = UserDefaults(suiteName: "com.apple.HIToolbox")?.integer(forKey: "AppleFnUsageType") ?? 0
         if fnUsage == 1 || fnUsage == 2 {
@@ -1247,7 +1251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), keyItem, handsFreeItem, micItem, copyItem, restart, loginItem, updateItem, .separator(), quit]
+        items += [.separator(), keyItem, handsFreeItem, micItem, copyItem, loginItem, updateItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
 
@@ -1546,6 +1550,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.hide()
         }
         setupItem.isHidden = !needsSetup
+        switch state {
+        case .failed, .stopped: retryItem.isHidden = false
+        default: retryItem.isHidden = true
+        }
         // Explain a setup problem once, without waiting for the user to open the menu.
         if needsSetup && alertedFor != state {
             alertedFor = state
