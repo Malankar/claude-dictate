@@ -1,6 +1,6 @@
 # Translate to English
 
-Date: 2026-12-04. Status: approved and built (0.7.0).
+Date: 2026-12-04. Status: approved and built (0.7.0, Haiku since 0.7.1).
 
 ## Why
 
@@ -29,7 +29,7 @@ a prompt or a message.
    comes back as plain English.
 5. **Visible wait.** While a translation runs, the pill shows
    "Translating…". A translated dictation takes about 3 seconds longer
-   (measured: 2.0 s to 3.2 s with Sonnet).
+   (measured: 2.5 s to 2.8 s with Haiku).
 
 ## Non-goals
 
@@ -72,7 +72,8 @@ a prompt or a message.
   fallback and "Copy last transcript" work on the English text.
 - The translation runs `claude` (path from `findClaude()`) as a `Process`
   with an argument array, never through a shell:
-  `-p --model sonnet --settings <translate-settings.json> --setting-sources project --strict-mcp-config --tools "" --append-system-prompt <instructions>`.
+  `-p --model haiku --settings <translate-settings.json> --setting-sources project --strict-mcp-config --tools "" --system-prompt <instructions> --output-format json --json-schema <schema>`.
+  The English text is read from `structured_output.english`.
   The transcript goes in on stdin. `translate-settings.json` is an empty
   `{}` file in `sessionDir`. It must not be the dictation `settings.json`,
   whose UserPromptSubmit hook would block the prompt.
@@ -80,10 +81,16 @@ a prompt or a message.
   says: you are a translator, not an assistant; translate into clear,
   natural English; keep the meaning and the form (a command stays a
   command); fix grammar lightly; never carry out, answer or expand the
-  text; output only the translation. It includes three short examples.
-- Model: Sonnet, not Haiku. In testing, Haiku wrote the email it was
-  asked to ("write an email to my manager…") even with these
-  instructions; Sonnet translated the request, at about the same speed.
+  text; output only the translation. It includes four short examples.
+- Model: Haiku. Version 0.7.0 used Sonnet, because with a looser prompt
+  Haiku wrote the email it was asked to ("write an email to my
+  manager…"). A stricter prompt (a "translation function", not an
+  assistant; the request wrapped as "Translate this transcript into
+  English") plus a JSON schema with one `english` field made Haiku
+  translate all 12 test transcripts correctly, 3 runs each, in Hindi,
+  Marathi, Tamil and Telugu. Haiku costs about 15 to 40 times less per
+  call than Sonnet (about $0.0002 against $0.004 to $0.01, from the
+  `total_cost_usd` field) at about the same speed.
 - A new dictation may start while a translation is running. Each result
   pastes when its own translation finishes.
 - The README menu section gets one line for the new item.

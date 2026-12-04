@@ -93,7 +93,7 @@ release page instead.
 
 "Translate to English" (off by default) lets you speak another language and get
 English text. When dictation comes back in a non-Latin script (Hindi, Marathi,
-Tamil, Telugu and so on), the app asks Claude Sonnet, through a one-off
+Tamil, Telugu and so on), the app asks Claude Haiku, through a one-off
 `claude -p` call on your subscription, to translate it, then pastes the English.
 This adds about 2 to 3 seconds and shows "Translating…". Dictation that is
 already in English letters is pasted at once, unchanged. If the translation
