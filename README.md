@@ -99,16 +99,18 @@ This adds about 2 to 3 seconds and shows "Translating…". Dictation that is
 already in English letters is pasted at once, unchanged. If the translation
 fails or takes more than 20 seconds, the original text is pasted.
 
-To get a polished version of what you said, end the dictation with "rephrase
-this sentence". The app removes the phrase, asks Claude Haiku (one `claude -p`
-call) to fix the grammar, drop filler words and make the text clear and
-professional, then pastes the result. For example, "so um I think we should like
-ship it friday, rephrase this sentence" pastes "I think we should ship it on
-Friday." This adds about 2 to 3 seconds and shows "Rephrasing…". A request stays
-a request: "write an email to Raj…" is rephrased, not answered. With "Translate
-to English" on, dictation in another language is translated and polished in the
-same call. Dictation without the phrase is not affected. If the call fails, your
-words are pasted without the phrase.
+To get a polished version of what you said, tap Shift once while recording,
+either while holding Fn or in hands-free mode. The pill shows "· Rephrase", and
+a second tap turns it off again. When the recording stops, the app asks Claude
+Haiku (one `claude -p` call) to fix the grammar, drop filler words and make the
+text clear and professional, then pastes the result. For example, "so um I
+think we should like ship it friday" pastes "I think we should ship it on
+Friday." This adds about 2 to 3 seconds and shows "Rephrasing…". A request
+stays a request: "write an email to Raj…" is rephrased, not answered. With
+"Translate to English" on, dictation in another language is translated and
+polished in the same call. Shift pressed with another key (typing a capital
+letter) does not count. Dictation without the tap is not affected. If the call
+fails, your words are pasted as they are.
 
 To pick the microphone, open "Microphone" in the menu and choose one. Claude
 Code has no microphone setting of its own and records from your Mac's default

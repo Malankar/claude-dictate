@@ -1226,23 +1226,9 @@ enum Translator {
 
 // MARK: - Rephrase on a spoken keyword
 
-/// A dictation that ends with "rephrase this sentence" is cleaned up and polished
-/// before pasting. Dictation without the phrase never reaches this code's model call.
+/// A dictation marked with a tap of Shift while recording is cleaned up and
+/// polished before pasting. Unmarked dictation never reaches this code.
 enum Rephraser {
-    /// The phrase at the very end, with any punctuation or spaces around it.
-    /// "the" covers a likely mishearing of "this".
-    private static let trigger = try! NSRegularExpression(
-        pattern: "[\\s,.;:!?-]*\\brephrase\\s+(this|the)\\s+sentence[\\s.,;:!?]*$",
-        options: [.caseInsensitive])
-
-    /// The text before the phrase (possibly empty), or nil when the phrase is not at the end.
-    static func strip(_ text: String) -> String? {
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = trigger.firstMatch(in: text, range: range),
-              let found = Range(match.range, in: text) else { return nil }
-        return String(text[..<found.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     /// Same framing as the translator: a function, not an assistant, so dictated
     /// requests are rephrased, never carried out.
     static func instructions(toEnglish: Bool) -> String {
@@ -1373,6 +1359,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var handsFreeStartedAt = Date()
     private var handsFreeTimer: Timer?
     private var pendingStart: DispatchWorkItem?
+    /// A lone tap of Shift during a recording marks it for rephrasing; a second tap unmarks it.
+    private var rephraseNext = false
+    private var shiftDownAt: Date?
+    private var shiftDirty = false
+    /// Counts dictations the user started, so a late paste knows whether a newer one is running.
+    private var recordingsStarted = 0
     private let keyItem = NSMenuItem(title: "Dictation key", action: nil, keyEquivalent: "")
     private let keyMenu = NSMenu()
     private let handsFreeItem = NSMenuItem(title: "Hands-free key", action: nil, keyEquivalent: "")
@@ -1509,6 +1501,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Any other key pressed while a dictation key is down means a shortcut, not a dictation.
         let keys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
+            // Shift with a letter is typing, not a rephrase tap.
+            if self?.shiftDownAt != nil { self?.shiftDirty = true }
             self?.otherKeyUsed()
         }
         monitors = [flags, keys].compactMap { $0 }
@@ -1522,6 +1516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func flagsChanged(_ event: NSEvent) {
         let flags = event.modifierFlags
         let modifiers = flags.intersection(.deviceIndependentFlagsMask)
+        if shiftChanged(event, modifiers: modifiers) { return }
         if let key = heldKey {
             if !key.isDown(flags) {
                 keyReleased(key)
@@ -1535,6 +1530,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alone = modifiers.subtracting([key.flag, .capsLock, .numericPad]).isEmpty && !key.otherSideDown(flags)
         guard alone else { return }
         keyPressed(key)
+    }
+
+    /// Handles Shift while a recording runs: a lone tap toggles rephrasing.
+    /// Returns true when the event was Shift and needs nothing else.
+    private func shiftChanged(_ event: NSEvent, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let isShift = event.keyCode == UInt16(kVK_Shift) || event.keyCode == UInt16(kVK_RightShift)
+        guard mode != .idle, session.state == .recording else {
+            shiftDownAt = nil
+            return false
+        }
+        // Other modifiers that may be down: the held dictation key, Caps Lock.
+        var others = modifiers.subtracting([.shift, .capsLock, .numericPad])
+        if let key = heldKey { others.remove(key.flag) }
+        guard isShift else {
+            if shiftDownAt != nil { shiftDirty = true }
+            return false
+        }
+        if modifiers.contains(.shift) {
+            shiftDownAt = Date()
+            shiftDirty = !others.isEmpty
+        } else if let down = shiftDownAt {
+            shiftDownAt = nil
+            if !shiftDirty && others.isEmpty && Date().timeIntervalSince(down) < tapMaxDuration {
+                rephraseNext.toggle()
+                log("rephrase \(rephraseNext ? "on" : "off") for this dictation")
+                overlay.show(recordingText, color: .systemRed, pulse: true)
+            }
+        }
+        return true
     }
 
     private func keyPressed(_ key: DictationKey) {
@@ -1611,6 +1635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         mode = .holding
+        newDictation()
         session.beginRecording()
     }
 
@@ -1628,7 +1653,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         handsFreeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.handsFreeTick()
         }
+        newDictation()
         session.beginRecording()
+    }
+
+    private func newDictation() {
+        recordingsStarted += 1
+        rephraseNext = false
+        shiftDownAt = nil
     }
 
     private func stopHandsFree() {
@@ -1646,7 +1678,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log("hands-free limit reached; stopping")
             stopHandsFree()
         } else if left <= 30, session.state == .recording {
-            overlay.show("Hands-free: tap \(handsFreeLabel) to stop (\(Int(left.rounded(.up)))s left)",
+            overlay.show("Hands-free: tap \(handsFreeLabel) to stop (\(Int(left.rounded(.up)))s left)"
+                         + (rephraseNext ? " · Rephrase" : ""),
                          color: .systemRed, pulse: true)
         }
     }
@@ -1659,9 +1692,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Menu and status
 
     private var recordingText: String {
-        mode == .handsFree
+        (mode == .handsFree
             ? "Hands-free: tap \(handsFreeLabel) to stop"
-            : "Recording… release \(hotKeyLabel) to stop"
+            : "Recording… release \(hotKeyLabel) to stop")
+            + (rephraseNext ? " · Rephrase" : "")
     }
 
     private func render(_ state: SessionState) {
@@ -1748,20 +1782,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func deliver(_ text: String?) {
+        let wantsRephrase = rephraseNext
+        rephraseNext = false
+        let dictation = recordingsStarted
         guard let text else {
             resultLine.title = "Last: no speech captured"
             overlay.show("No speech captured", color: .systemGray, pulse: false, hideAfter: 1.8)
             return
         }
-        // Ending with "rephrase this sentence" asks for a polished version instead.
-        if let rest = Rephraser.strip(text) {
-            rephrase(rest)
+        // Shift was tapped during the recording: paste a polished version instead.
+        if wantsRephrase {
+            rephrase(text, dictation: dictation)
             return
         }
         // English (no letters beyond the Latin ranges) is pasted at once, untouched.
         guard Settings.translateToEnglish, Translator.needsTranslation(text),
               let claude = session.claudePath else {
-            paste(text)
+            paste(text, dictation: dictation)
             return
         }
         resultLine.title = "Last: translating…"
@@ -1773,26 +1810,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
                 if let english {
                     log("translated \(text.count) characters to \(english.count) in \(seconds)s")
-                    self.paste(english)
+                    self.paste(english, dictation: dictation)
                 } else {
                     // Never lose the dictation: paste what was said instead.
                     log("translation failed after \(seconds)s; pasting the original")
-                    self.paste(text, note: "Translation failed, pasted original")
+                    self.paste(text, note: "Translation failed, pasted original", dictation: dictation)
                 }
             }
         }
     }
 
-    /// Rephrases `text` (the dictation without its trailing keyword) and pastes the result.
+    /// Rephrases `text` and pastes the result.
     /// With "Translate to English" on and non-Latin text, the same call also translates.
-    private func rephrase(_ text: String) {
-        guard !text.isEmpty else {
-            resultLine.title = "Last: nothing to rephrase"
-            overlay.show("Nothing to rephrase", color: .systemGray, pulse: false, hideAfter: 1.8)
-            return
-        }
+    private func rephrase(_ text: String, dictation: Int) {
         guard let claude = session.claudePath else {
-            paste(text, note: "Rephrase failed, pasted original")
+            paste(text, note: "Rephrase failed, pasted original", dictation: dictation)
             return
         }
         let toEnglish = Settings.translateToEnglish && Translator.needsTranslation(text)
@@ -1806,11 +1838,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let polished {
                     log("rephrased \(text.count) characters to \(polished.count) in \(seconds)s"
                         + (toEnglish ? " (with translation)" : ""))
-                    self.paste(polished)
+                    self.paste(polished, dictation: dictation)
                 } else {
-                    // Never lose the dictation: paste what was said, without the keyword.
+                    // Never lose the dictation: paste what was said.
                     log("rephrase failed after \(seconds)s; pasting the original")
-                    self.paste(text, note: "Rephrase failed, pasted original")
+                    self.paste(text, note: "Rephrase failed, pasted original", dictation: dictation)
                 }
             }
         }
@@ -1818,7 +1850,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Pastes the text into the focused app, or copies it when that is not possible.
     /// `note`, when set, replaces the usual brief pill after a paste.
-    private func paste(_ text: String, note: String? = nil) {
+    /// `dictation` is the value of `recordingsStarted` when this text was captured.
+    private func paste(_ text: String, note: String? = nil, dictation: Int) {
         lastTranscript = text
         copyItem.isEnabled = true
         let pasteboard = NSPasteboard.general
@@ -1841,8 +1874,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let note {
             overlay.show(note, color: .systemOrange, pulse: false, hideAfter: 3)
-        } else if session.state != .recording && session.state != .transcribing {
-            // A translation can finish while the next dictation is running; keep its pill.
+        } else if recordingsStarted == dictation {
+            // The session is still "transcribing" here, so check for a newer dictation
+            // instead: a translation can finish while the next one runs; keep its pill.
             overlay.hide()
         }
         let ours = pasteboard.changeCount

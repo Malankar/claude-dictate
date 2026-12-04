@@ -55,3 +55,11 @@ Exact prompt wording, tuned against the test cases. Release as v0.8.0 like earli
 ## Result
 
 The first prompt passed 30/30 (10 cases, 3 runs each), including requests, questions, a prompt-injection attempt, Hindi and Marathi with translate on, and Hindi with translate off (stays Hindi). A single call takes 2.4 to 3.0 s. The detector passed 9/9 punctuation, case and mid-sentence cases. Translation and rephrasing now share one `HaikuCall.run` helper.
+
+## Change in 0.8.1: Shift tap instead of the spoken phrase
+
+Live use showed the spoken phrase is unreliable: in 2 of 3 English tries the transcript's ending did not match, and in mixed-language dictation the phrase can come out in Devanagari. Matching more loosely would also fire on normal sentences that end with "rephrase it" and cut those words.
+
+The trigger is now a lone tap of Shift (left or right) during a recording, in hold or hands-free mode. A second tap undoes it. The recording pill adds "· Rephrase" while it is on. Shift pressed with another key or modifier does not count, so typing a capital letter in another app during a hands-free recording does not trigger it. Shift while holding Fn is not treated as a shortcut once recording has started. The phrase detector and its "Nothing to rephrase" case are removed; nothing is cut from the text.
+
+Same release fixes a stuck "Transcribing…" pill: the transcript is delivered while the session state is still "transcribing", so the 0.7.0 check that kept the pill for a newer dictation also kept it after every plain paste. The check now compares a counter of user-started dictations.
