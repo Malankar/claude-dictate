@@ -65,7 +65,8 @@ pasted. It stays on the clipboard instead, and the pill says "No text box.
 Copied, press ⌘V to paste".
 
 The menu-bar icon shows the state, the last result, "Dictation key",
-"Hands-free key", "Microphone", "Copy last transcript", "Start at login" and
+"Hands-free key", "Microphone", "Translate to English", "Copy last transcript",
+"Start at login" and
 "Check for Updates…". If the hidden Claude session fails to start, a "Try Again"
 item appears under the status line.
 
@@ -89,6 +90,14 @@ app installs an update only if it is signed with that same certificate. Moving
 from 0.4.0 or older to 0.5.0 asks for both permissions once more. If the app
 runs from the disk image or from a folder you cannot write to, it opens the
 release page instead.
+
+"Translate to English" (off by default) lets you speak another language and get
+English text. When dictation comes back in a non-Latin script (Hindi, Marathi,
+Tamil, Telugu and so on), the app asks Claude Sonnet, through a one-off
+`claude -p` call on your subscription, to translate it, then pastes the English.
+This adds about 2 to 3 seconds and shows "Translating…". Dictation that is
+already in English letters is pasted at once, unchanged. If the translation
+fails or takes more than 20 seconds, the original text is pasted.
 
 To pick the microphone, open "Microphone" in the menu and choose one. Claude
 Code has no microphone setting of its own and records from your Mac's default
