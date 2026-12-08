@@ -60,8 +60,13 @@ For long dictations, use hands-free mode: double-tap Fn, speak as long as you
 like, then tap Fn once to stop. Hands-free recordings stop by themselves after
 5 minutes; the pill counts down the last 30 seconds.
 
-If no text box has focus (for example Finder is in front), the text is not
-pasted. It stays on the clipboard instead, and the pill says "No text box.
+After each dictation, a box in the same place as the pill shows the text with
+a Copy button. It closes after 5 seconds, or 2 seconds after you move the mouse
+off it. If the text did not land anywhere (some apps don't tell macOS whether a
+text box has focus), click Copy, click where you want the text, and press ⌘V.
+
+If no text box has focus for sure (for example Finder is in front), the text is
+not pasted. It stays on the clipboard instead, and the box says "No text box.
 Copied, press ⌘V to paste".
 
 The menu-bar icon shows the state, the last result, "Dictation key",

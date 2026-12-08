@@ -1086,13 +1086,128 @@ final class Overlay {
             stack.topAnchor.constraint(equalTo: background.topAnchor),
             stack.bottomAnchor.constraint(equalTo: background.bottomAnchor),
         ])
+        pill = background
         panel.contentView = background
     }
 
+    private let pill: NSView
+    private var boxText = ""
+    private weak var copyButton: NSButton?
+
     var contentView: NSView { panel.contentView! }
+
+    /// Puts the panel at the pill's place: centred, low on the screen with the mouse.
+    private func place(_ size: NSSize) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        panel.setFrame(NSRect(x: area.midX - size.width / 2, y: area.minY + 90, width: size.width, height: size.height),
+                       display: true)
+        panel.orderFrontRegardless()
+    }
+
+    private func hide(after delay: TimeInterval) {
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.panel.orderOut(nil) }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// The box shown after a dictation: a status line, the transcript and a Copy
+    /// button. It takes clicks but never keyboard focus, so the app in front keeps
+    /// the cursor. It closes after 5 s, or 2 s after the mouse leaves it.
+    func showTranscript(_ text: String, status: String, color: NSColor) {
+        boxText = text
+        let box = HoverView()
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 0.92).cgColor
+        box.layer?.cornerRadius = 16
+        box.onEnter = { [weak self] in self?.hideWork?.cancel() }
+        box.onExit = { [weak self, weak box] in
+            guard let self, let box, self.panel.contentView === box else { return }
+            self.hide(after: 2)
+        }
+
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4
+        dot.layer?.backgroundColor = color.cgColor
+        let statusLabel = NSTextField(labelWithString: status)
+        statusLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        statusLabel.textColor = NSColor(calibratedWhite: 1, alpha: 0.6)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        let close = FirstClickButton(title: "✕", target: self, action: #selector(closeClicked))
+        close.isBordered = false
+        close.contentTintColor = NSColor(calibratedWhite: 1, alpha: 0.6)
+        close.font = .systemFont(ofSize: 12, weight: .semibold)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let top = NSStackView(views: [dot, statusLabel, spacer, close])
+        top.orientation = .horizontal
+        top.spacing = 7
+        top.alignment = .centerY
+
+        let body = NSTextField(wrappingLabelWithString: text)
+        body.font = .systemFont(ofSize: 14)
+        body.textColor = .white
+        body.maximumNumberOfLines = 3
+        body.lineBreakMode = .byWordWrapping
+        body.cell?.truncatesLastVisibleLine = true
+        body.isSelectable = false
+        body.preferredMaxLayoutWidth = 388
+
+        let copy = FirstClickButton(title: "Copy", target: self, action: #selector(copyClicked))
+        copy.bezelStyle = .rounded
+        copy.controlSize = .regular
+        copyButton = copy
+        let row = NSStackView(views: [NSView(), copy])
+        row.orientation = .horizontal
+
+        let stack = NSStackView(views: [top, body, row])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(stack)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 8),
+            dot.heightAnchor.constraint(equalToConstant: 8),
+            box.widthAnchor.constraint(equalToConstant: 420),
+            top.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
+            body.widthAnchor.constraint(equalToConstant: 388),
+            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: box.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+        ])
+
+        hideWork?.cancel()
+        panel.contentView = box
+        panel.ignoresMouseEvents = false
+        box.layoutSubtreeIfNeeded()
+        place(box.fittingSize)
+        hide(after: 5)
+    }
+
+    @objc private func copyClicked() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(boxText, forType: .string)
+        copyButton?.title = "Copied ✓"
+        hide(after: 1)
+    }
+
+    @objc private func closeClicked() { hide() }
 
     func show(_ text: String, color: NSColor, pulse: Bool, hideAfter: TimeInterval? = nil) {
         hideWork?.cancel()
+        if panel.contentView !== pill {
+            panel.contentView = pill
+        }
+        panel.ignoresMouseEvents = true
         label.stringValue = text
         dot.layer?.backgroundColor = color.cgColor
         dot.layer?.removeAllAnimations()
@@ -1105,24 +1220,35 @@ final class Overlay {
             animation.repeatCount = .infinity
             dot.layer?.add(animation, forKey: "pulse")
         }
-        let size = contentView.fittingSize
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
-        let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        panel.setFrame(NSRect(x: area.midX - size.width / 2, y: area.minY + 90, width: size.width, height: size.height),
-                       display: true)
-        panel.orderFrontRegardless()
-        if let hideAfter {
-            let work = DispatchWorkItem { [weak self] in self?.panel.orderOut(nil) }
-            hideWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + hideAfter, execute: work)
-        }
+        place(contentView.fittingSize)
+        if let hideAfter { hide(after: hideAfter) }
     }
 
     func hide() {
         hideWork?.cancel()
         panel.orderOut(nil)
     }
+}
+
+/// Tells the transcript box when the mouse enters or leaves it.
+final class HoverView: NSView {
+    var onEnter: (() -> Void)?
+    var onExit: (() -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { onEnter?() }
+    override func mouseExited(with event: NSEvent) { onExit?() }
+}
+
+/// A button that works on the first click, even while another app is in front.
+final class FirstClickButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// The menu-bar picture for a state. Recording is drawn in solid red; the
@@ -1167,6 +1293,14 @@ func renderCheck(into folder: String) -> Never {
     let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
     if let rep { view.cacheDisplay(in: view.bounds, to: rep) }
     save(rep, "overlay-recording.png")
+    overlay.showTranscript("Send the report to the team tomorrow morning, and remind everyone that the review "
+                           + "moved to Thursday afternoon because the room is booked on Wednesday all day long.",
+                           status: "Pasted", color: .systemGreen)
+    let box = overlay.contentView
+    box.layoutSubtreeIfNeeded()
+    let boxRep = box.bitmapImageRepForCachingDisplay(in: box.bounds)
+    if let boxRep { box.cacheDisplay(in: box.bounds, to: boxRep) }
+    save(boxRep, "overlay-transcript.png")
     overlay.hide()
     print("overlay size: \(view.bounds.size)")
     exit(0)
@@ -1871,7 +2005,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         guard AXIsProcessTrusted() else {
             resultLine.title = "Last: copied \(text.count) characters (press Command+V)"
-            overlay.show("Copied. Press Command+V to paste", color: .systemGreen, pulse: false, hideAfter: 2.5)
+            if recordingsStarted == dictation {
+                overlay.showTranscript(text, status: "Copied. Press ⌘V to paste", color: .systemGreen)
+            }
             return
         }
         if Focus.surelyNoTextBox() {
@@ -1879,15 +2015,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
             resultLine.title = "Last: no text box, copied \(text.count) characters"
-            overlay.show("No text box. Copied, press ⌘V to paste", color: .systemGreen, pulse: false, hideAfter: 4)
+            if recordingsStarted == dictation {
+                overlay.showTranscript(text, status: "No text box. Copied, press ⌘V to paste", color: .systemGreen)
+            }
             return
         }
-        if let note {
-            overlay.show(note, color: .systemOrange, pulse: false, hideAfter: 3)
-        } else if recordingsStarted == dictation {
-            // The session is still "transcribing" here, so check for a newer dictation
-            // instead: a translation can finish while the next one runs; keep its pill.
-            overlay.hide()
+        // The session is still "transcribing" here, so check for a newer dictation
+        // instead: a translation can finish while the next one runs; keep its pill.
+        // The box shows after every paste, because macOS cannot say whether the
+        // paste landed; its Copy button saves the text when it did not.
+        if recordingsStarted == dictation {
+            overlay.showTranscript(text, status: note ?? "Pasted", color: note == nil ? .systemGreen : .systemOrange)
         }
         let ours = pasteboard.changeCount
         let source = CGEventSource(stateID: .combinedSessionState)
