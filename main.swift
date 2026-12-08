@@ -409,6 +409,26 @@ final class ClaudeSession {
         _ = Darwin.write(master, bytes, bytes.count)
     }
 
+    /// Empties Claude Code's input box. Ctrl+U deletes one wrapped line of the
+    /// box per press, and a long transcript wraps over many lines, so it is
+    /// pressed enough times for a very long dictation (about 60 lines, or
+    /// 5,000 characters). Extra presses on an empty box do nothing. The presses
+    /// go out three at a time, because a long burst of keys arriving at once is
+    /// ignored. Leftover text would be sent with the next dictation, or would
+    /// stop the next recording from starting at all.
+    private func clearInput(then next: (() -> Void)? = nil) {
+        let groups = 20
+        let gap = 0.005
+        for group in 0..<groups {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(group) * gap) {
+                self.write("\u{15}\u{15}\u{15}")
+            }
+        }
+        if let next {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(groups) * gap + 0.02, execute: next)
+        }
+    }
+
     private func drain() {
         var buffer = [UInt8](repeating: 0, count: 65536)
         while master >= 0 {
@@ -495,11 +515,11 @@ final class ClaudeSession {
 
     private func startRecording() {
         try? fm.removeItem(at: transcriptURL)
-        write("\u{15}")
         state = .recording
-        // Space goes out after 0.1 s, so that is when the recording really starts.
-        recordingStartedAt = Date().addingTimeInterval(0.1)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        // Space goes out once the input box is empty, so that is when the
+        // recording really starts.
+        recordingStartedAt = Date().addingTimeInterval(0.12)
+        clearInput {
             self.write(" ")
         }
         watchForSelfStop()
@@ -562,11 +582,11 @@ final class ClaudeSession {
             // Claude Code drops a near-silent recording at once, but ignores a new
             // start that comes sooner than about a second after the stop.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.write("\u{15}\u{15}\u{15}")
+                self.clearInput()
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 guard self.state == .cancelling else { return }
-                self.write("\u{15}\u{15}\u{15}")
+                self.clearInput()
                 try? fm.removeItem(at: transcriptURL)
                 if self.startQueued {
                     self.startQueued = false
@@ -593,10 +613,16 @@ final class ClaudeSession {
     func submitTyped(_ text: String) {
         guard state == .ready else { return }
         try? fm.removeItem(at: transcriptURL)
-        write("\u{15}")
+        clearInput()
         state = .transcribing
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.write(text) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+        // Typed in small pieces, so Claude Code does not take it for a paste.
+        let pieces = stride(from: 0, to: text.count, by: 8).map {
+            String(text.dropFirst($0).prefix(8))
+        }
+        for (index, piece) in pieces.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 + Double(index) * 0.01) { self.write(piece) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1 + Double(pieces.count) * 0.01) {
             self.write("\r")
             self.stopSentAt = Date()
             self.awaitTranscript(enterFallback: nil, timeout: 10)
@@ -648,10 +674,10 @@ final class ClaudeSession {
     /// It is cleared twice because the prompt can come back a little late.
     private func finishDictation() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            self.write("\u{15}\u{15}\u{15}")
+            self.clearInput()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            self.write("\u{15}\u{15}\u{15}")
+            self.clearInput()
             if self.state == .transcribing { self.state = .ready }
         }
     }
@@ -944,7 +970,11 @@ final class Updater {
 // MARK: - Self-test (no microphone, no menu-bar item)
 
 func runSelfTest(approveTrust: Bool) -> Never {
-    let phrases = ["self test one", "second phrase here"]
+    // The long phrase wraps over many lines of Claude Code's input box. The
+    // phrase after it checks that none of the long one is left behind.
+    let long = (1...14).map { "Sentence number \($0) of a long dictation that wraps over several lines." }
+        .joined(separator: " ")
+    let phrases = ["self test one", long, "second phrase here"]
     var captured: [String?] = []
     let session = ClaudeSession(voiceEnabled: false)
     session.onTranscript = { text in
@@ -984,7 +1014,7 @@ func runSelfTest(approveTrust: Bool) -> Never {
         }
     }
     session.start()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 90) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 120) {
         print("RESULT: FAIL (timed out)")
         session.stop()
         exit(1)
