@@ -107,6 +107,11 @@ let minRecording: TimeInterval = 0.7
 /// Hands-free recordings stop on their own after this long.
 let handsFreeLimit: TimeInterval = 5 * 60
 
+/// "Send Feedback…" opens this Google Form; responses collect in the form.
+let feedbackFormURL = "https://docs.google.com/forms/d/e/1FAIpQLSetmP-jb58J6ToKiJDvZ_37-U083RMnVqDO_0_641XbtdcNFA/viewform"
+/// The form's "App and macOS version" question, filled in by the app.
+let feedbackVersionField = "entry.36731426"
+
 let fm = FileManager.default
 let dataDir: URL = {
     if let override = ProcessInfo.processInfo.environment["CLAUDE_DICTATE_HOME"], !override.isEmpty {
@@ -1418,6 +1423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         retryItem.isHidden = true
         updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         updateItem.target = self
+        let versionLine = NSMenuItem(title: "ClaudeDictate \(Updates.currentVersion)", action: nil, keyEquivalent: "")
+        versionLine.isEnabled = false
+        let feedbackItem = NSMenuItem(title: "Send Feedback…", action: #selector(sendFeedback), keyEquivalent: "")
+        feedbackItem.target = self
         let quit = NSMenuItem(title: "Quit ClaudeDictate", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         var items: [NSMenuItem] = [statusLine, resultLine, setupItem, retryItem, accessItem]
@@ -1429,7 +1438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), keyItem, handsFreeItem, micItem, translateItem, copyItem, loginItem, updateItem, .separator(), quit]
+        items += [.separator(), keyItem, handsFreeItem, micItem, translateItem, copyItem, loginItem,
+                  .separator(), versionLine, updateItem, feedbackItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
 
@@ -2127,6 +2137,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         NSApp.terminate(nil)
+    }
+
+    /// Opens the feedback Google Form with the app and macOS versions already filled in.
+    @objc private func sendFeedback() {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let versions = "ClaudeDictate \(Updates.currentVersion), macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        var form = URLComponents(string: feedbackFormURL)!
+        form.queryItems = [URLQueryItem(name: "usp", value: "pp_url"),
+                           URLQueryItem(name: feedbackVersionField, value: versions)]
+        if let url = form.url { NSWorkspace.shared.open(url) }
     }
 
     @objc private func openAccessibility() {

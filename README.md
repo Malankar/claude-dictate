@@ -66,9 +66,12 @@ Copied, press ⌘V to paste".
 
 The menu-bar icon shows the state, the last result, "Dictation key",
 "Hands-free key", "Microphone", "Translate to English", "Copy last transcript",
-"Start at login" and
-"Check for Updates…". If the hidden Claude session fails to start, a "Try Again"
-item appears under the status line.
+"Start at login", the app version, "Check for Updates…" and "Send Feedback…".
+If the hidden Claude session fails to start, a "Try Again" item appears under
+the status line.
+
+"Send Feedback…" opens a short Google Form in your browser for bug reports and
+ideas. The app and macOS versions are filled in for you; nothing else is sent.
 
 To change keys, open "Dictation key" and choose Fn, Right ⌥ or Right ⌘. That key
 is held to talk and double-tapped for hands-free. "Hands-free key" is optional
