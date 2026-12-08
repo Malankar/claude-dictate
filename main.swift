@@ -1338,7 +1338,8 @@ enum Translator {
         meaning, or if there is none, say the meaning plainly.
         - Drop filler words and false starts (haan, na, matlab, yaar, ki, wo, um, actually, \
         basically) unless they carry meaning.
-        - Keep the form: a command stays a command, a question stays a question.
+        - Keep the form: a command stays a command, a question stays a question. Never turn \
+        a command into a question such as "Can you…?" or "Could you…?".
         - Keep the person: "I", "my", "you" stay as they are.
         - Keep names, numbers, code and technical terms.
         - Add no new facts and drop none.
@@ -1349,7 +1350,7 @@ enum Translator {
         <transcript>बॉस को मेसेज भेजो कि मैं लेट हूँ</transcript> -> Send a message to my boss saying I am late.
         <transcript>आज का मौसम कैसा है?</transcript> -> How is the weather today?
         <transcript>इस code को explain करो</transcript> -> Explain this code.
-        <transcript>हां तो वो जो file है ना, उसको ज़रा देख लेना, मतलब मेरे को डाउट है</transcript> -> Can you take a look at that file? I have my doubts about it.
+        <transcript>हां तो वो जो file है ना, उसको ज़रा देख लेना, मतलब मेरे को डाउट है</transcript> -> Take a look at that file. I have my doubts about it.
         <transcript>उसकी तो नाक कट गई सबके सामने</transcript> -> He was humiliated in front of everyone.
         """
 
