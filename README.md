@@ -60,22 +60,20 @@ For long dictations, use hands-free mode: double-tap Fn, speak as long as you
 like, then tap Fn once to stop. Hands-free recordings stop by themselves after
 5 minutes; the pill counts down the last 30 seconds.
 
-After each dictation, a box in the same place as the pill shows the text with
-a Copy button. It closes after 5 seconds, or 2 seconds after you move the mouse
-off it. If the text did not land anywhere (some apps don't tell macOS whether a
-text box has focus), click Copy, click where you want the text, and press ⌘V.
-
-To stop the box after normal pastes, untick "Show transcript after paste" in
-the menu. The box still shows when the text was only copied (no text box) or
-when translating or rephrasing failed.
+When a text box has focus, the text is pasted and nothing else appears. Some
+apps (Slack, VS Code, terminals) don't tell macOS what has focus; there the
+text is pasted too.
 
 If no text box has focus for sure (for example Finder is in front), the text is
-not pasted. It stays on the clipboard instead, and the box says "No text box.
-Copied, press ⌘V to paste".
+not pasted. It stays on the clipboard instead, and a box in the same place as
+the pill shows the text with a Copy button and says "No text box. Copied, press
+⌘V to paste". The box also shows when translating or rephrasing failed. It
+closes after 5 seconds, or 2 seconds after you move the mouse off it. If a
+paste ever lands nowhere, "Copy last transcript" in the menu still has the text.
 
 The menu-bar icon shows the state, the last result, "Dictation key",
-"Hands-free key", "Microphone", "Translate to English", "Show transcript after
-paste", "Copy last transcript", "Start at login", the app version, "Check for Updates…" and "Send Feedback…".
+"Hands-free key", "Microphone", "Translate to English", "Copy last transcript",
+"Start at login", the app version, "Check for Updates…" and "Send Feedback…".
 If the hidden Claude session fails to start, a "Try Again" item appears under
 the status line.
 

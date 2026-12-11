@@ -92,13 +92,6 @@ enum Settings {
         get { UserDefaults.standard.bool(forKey: "translateToEnglish") }
         set { UserDefaults.standard.set(newValue, forKey: "translateToEnglish") }
     }
-
-    /// Show the transcript box after a normal paste. On unless turned off.
-    /// The box still shows when the text was only copied or a step failed.
-    static var showTranscriptBox: Bool {
-        get { UserDefaults.standard.object(forKey: "showTranscriptBox") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "showTranscriptBox") }
-    }
 }
 
 var hotKeyLabel: String { Settings.dictationKey.label }
@@ -1529,7 +1522,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var alertedFor: SessionState?
     private var copyItem: NSMenuItem!
     private var translateItem: NSMenuItem!
-    private var boxItem: NSMenuItem!
     private var lastTranscript = ""
     private var hotKeyRegistered = false
     private enum Mode { case idle, holding, handsFree }
@@ -1596,9 +1588,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         translateItem = NSMenuItem(title: "Translate to English", action: #selector(toggleTranslate), keyEquivalent: "")
         translateItem.target = self
         translateItem.state = Settings.translateToEnglish ? .on : .off
-        boxItem = NSMenuItem(title: "Show transcript after paste", action: #selector(toggleTranscriptBox), keyEquivalent: "")
-        boxItem.target = self
-        boxItem.state = Settings.showTranscriptBox ? .on : .off
         copyItem = NSMenuItem(title: "Copy last transcript", action: #selector(copyLast), keyEquivalent: "")
         copyItem.target = self
         copyItem.isEnabled = false
@@ -1624,7 +1613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), keyItem, handsFreeItem, micItem, translateItem, boxItem, copyItem, loginItem,
+        items += [.separator(), keyItem, handsFreeItem, micItem, translateItem, copyItem, loginItem,
                   .separator(), versionLine, updateItem, feedbackItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
@@ -2074,12 +2063,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // The session is still "transcribing" here, so check for a newer dictation
         // instead: a translation can finish while the next one runs; keep its pill.
-        // The box shows after every paste, because macOS cannot say whether the
-        // paste landed; its Copy button saves the text when it did not.
-        // The user can turn the box off for clean pastes; a failure note still shows.
+        // A text box has focus, or the app does not say (Slack, VS Code, terminals),
+        // so the text is pasted and the pill just closes. The box shows only when
+        // translating or rephrasing failed; "Copy last transcript" keeps the text.
         if recordingsStarted == dictation {
-            if Settings.showTranscriptBox || note != nil {
-                overlay.showTranscript(text, status: note ?? "Pasted", color: note == nil ? .systemGreen : .systemOrange)
+            if let note {
+                overlay.showTranscript(text, status: note, color: .systemOrange)
             } else {
                 overlay.hide()
             }
@@ -2423,10 +2412,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleTranslate() {
         Settings.translateToEnglish.toggle()
         translateItem.state = Settings.translateToEnglish ? .on : .off
-    }
-    @objc private func toggleTranscriptBox() {
-        Settings.showTranscriptBox.toggle()
-        boxItem.state = Settings.showTranscriptBox ? .on : .off
     }
     @objc private func copyLast() {
         NSPasteboard.general.clearContents()
