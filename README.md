@@ -65,13 +65,17 @@ a Copy button. It closes after 5 seconds, or 2 seconds after you move the mouse
 off it. If the text did not land anywhere (some apps don't tell macOS whether a
 text box has focus), click Copy, click where you want the text, and press ⌘V.
 
+To stop the box after normal pastes, untick "Show transcript after paste" in
+the menu. The box still shows when the text was only copied (no text box) or
+when translating or rephrasing failed.
+
 If no text box has focus for sure (for example Finder is in front), the text is
 not pasted. It stays on the clipboard instead, and the box says "No text box.
 Copied, press ⌘V to paste".
 
 The menu-bar icon shows the state, the last result, "Dictation key",
-"Hands-free key", "Microphone", "Translate to English", "Copy last transcript",
-"Start at login", the app version, "Check for Updates…" and "Send Feedback…".
+"Hands-free key", "Microphone", "Translate to English", "Show transcript after
+paste", "Copy last transcript", "Start at login", the app version, "Check for Updates…" and "Send Feedback…".
 If the hidden Claude session fails to start, a "Try Again" item appears under
 the status line.
 
