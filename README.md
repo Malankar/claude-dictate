@@ -60,9 +60,16 @@ For long dictations, use hands-free mode: double-tap Fn, speak as long as you
 like, then tap Fn once to stop. Hands-free recordings stop by themselves after
 5 minutes; the pill counts down the last 30 seconds.
 
-When a text box has focus, the text is pasted and nothing else appears. Some
-apps (Slack, VS Code, terminals) don't tell macOS what has focus; there the
+When a text box has focus, the text is pasted and nothing else appears. If the
+app does not tell macOS what has focus (some terminals and other apps), the
 text is pasted too.
+
+Chrome (and Brave, Edge, Arc) and Electron apps (Slack, VS Code) report focus
+only to screen readers. So the app asks them to turn that on when they come to
+the front: `AXEnhancedUserInterface` for Chromium browsers and
+`AXManualAccessibility` for Electron apps. This is what lets a Chrome page with
+no text box focused show the box. Window managers such as Rectangle can move
+Chrome windows less smoothly while it is on.
 
 If no text box has focus for sure (for example Finder is in front), the text is
 not pasted. It stays on the clipboard instead, and a box in the same place as

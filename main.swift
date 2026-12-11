@@ -1033,6 +1033,36 @@ enum Focus {
         "AXPopUpButton", "AXTabGroup", "AXDockItem",
     ]
 
+    /// Chromium browsers. They answer "no value" for focus until asked to turn on
+    /// their accessibility tree with AXEnhancedUserInterface (they do not take
+    /// AXManualAccessibility). With the tree on, a page with nothing focused
+    /// reports AXWebArea, so the box can say "No text box".
+    private static let chromiumBrowsers: Set<String> = [
+        "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev",
+        "com.google.Chrome.canary", "org.chromium.Chromium", "com.brave.Browser",
+        "com.microsoft.edgemac", "company.thebrowser.Browser", "com.vivaldi.Vivaldi",
+        "com.operasoftware.Opera",
+    ]
+    private static var woken: Set<pid_t> = []
+
+    /// Asks Chromium browsers and Electron apps (Slack, VS Code) to report focus.
+    /// Both build that information only for screen readers, so without this they
+    /// always answer "no value" and the focus check stays unsure. Called when an
+    /// app comes to the front and when recording starts, so the tree is ready by
+    /// the time the text is pasted. Once per process.
+    static func wake(_ app: NSRunningApplication?) {
+        guard let app, AXIsProcessTrusted(), app.processIdentifier != getpid(),
+              woken.insert(app.processIdentifier).inserted else { return }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.5)
+        // Electron apps; other apps answer "attribute unsupported".
+        AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        // Chrome answers kAXErrorNotImplemented here but still turns the tree on.
+        if let id = app.bundleIdentifier, chromiumBrowsers.contains(id) {
+            AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+    }
+
     /// The focused element of the app in front. The system-wide query fails
     /// with kAXErrorCannotComplete on some Macs, so the app's own element is asked.
     static func focusedRole() -> (role: String?, editable: Bool, nothingFocused: Bool) {
@@ -1565,6 +1595,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         quitOtherCopies()
+        Focus.wake(NSWorkspace.shared.frontmostApplication)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            Focus.wake(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -1927,6 +1963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch state {
         case .recording:
             overlay.show(recordingText, color: .systemRed, pulse: true)
+            Focus.wake(NSWorkspace.shared.frontmostApplication)
         case .transcribing:
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
         case .cancelling:
