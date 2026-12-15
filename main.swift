@@ -1274,16 +1274,33 @@ func runLogicChecks() -> Bool {
         var noTextBox = false
         var ascii = true
         var backspaces = 0
+        /// The cursor, as the number of characters before it.
+        var caret = 0
+        /// Arrow keys pressed.
+        var moves = 0
         /// With `stepped` on, waits are kept here until `step` or `run` lets
         /// them pass. Otherwise time passes at once.
         var stepped = false
         var waits: [(delay: TimeInterval, work: () -> Void)] = []
         func typer(enabled: Bool = true) -> LiveTyper {
             LiveTyper(enabled: enabled, world: LiveTyper.World(
-                type: { self.box += $0 },
+                type: {
+                    var characters = Array(self.box)
+                    characters.insert(contentsOf: $0, at: self.caret)
+                    self.box = String(characters)
+                    self.caret += $0.count
+                },
                 backspace: {
                     self.backspaces += $0
-                    self.box.removeLast(min($0, self.box.count))
+                    let count = min($0, self.caret)
+                    var characters = Array(self.box)
+                    characters.removeSubrange((self.caret - count)..<self.caret)
+                    self.box = String(characters)
+                    self.caret -= count
+                },
+                move: {
+                    self.moves += abs($0)
+                    self.caret = min(max(self.caret + $0, 0), self.box.count)
                 },
                 frontApp: { self.app },
                 isTextBox: { self.textBox },
@@ -1307,7 +1324,7 @@ func runLogicChecks() -> Bool {
     check("words are typed as they come", desk.box == "Hello. Can" && typer.typed == "Hello. Can")
     check("the same final text ends with nothing to do", typer.finish(with: "Hello. Can") == .done)
     check("words missing at the end are handed back to paste",
-          typer.finish(with: "Hello. Can you?") == .add(" you?", deleted: 0))
+          typer.finish(with: "Hello. Can you?") == .add(" you?", keys: 0))
 
     desk = Desk()
     typer = desk.typer()
@@ -1372,7 +1389,7 @@ func runLogicChecks() -> Bool {
     typer.update("send to Priya now", held: .fn)
     check("nothing is deleted while a key is held", desk.box == "send to pria")
     check("the end step fixes what differs",
-          typer.finish(with: "send to Priya now") == .add("Priya now", deleted: 4) && desk.box == "send to ")
+          typer.finish(with: "send to Priya now") == .add("Priya now", keys: 4) && desk.box == "send to ")
 
     desk = Desk()
     typer = desk.typer()
@@ -1428,7 +1445,7 @@ func runLogicChecks() -> Bool {
     typer = desk.typer()
     typer.update("Hello there", held: nil)
     check("the end step takes over the letters still waiting",
-          typer.finish(with: "Hello there") == .add("ello there", deleted: 0))
+          typer.finish(with: "Hello there") == .add("ello there", keys: 0))
     desk.run()
     check("letters dropped at the end are not typed later", desk.box == "H")
     check("a short rest is typed out, not pasted", typer.typeRest("ello there", held: nil))
@@ -1472,8 +1489,99 @@ func runLogicChecks() -> Bool {
     check("a refused rest types nothing", desk.box == "a")
     check("a rest with Right ⌥ held is typed out", typer.typeRest(" b", held: .rightOption) && desk.box == "a b")
 
-    check("no deleting adds no wait before the clipboard is put back", Keys.settleTime(deleted: 0) == 0)
-    check("each deleted character adds a hundredth of a second", abs(Keys.settleTime(deleted: 300) - 3) < 0.001)
+    check("no keys add no wait before the clipboard is put back", Keys.settleTime(keys: 0) == 0)
+    check("each key sent adds a hundredth of a second", abs(Keys.settleTime(keys: 300) - 3) < 0.001)
+
+    // The parts of the typed text that the final text has differently.
+    func parts(_ typed: String, _ final: String) -> String {
+        LiveTyper.fixes(from: typed, to: final).map { "\($0.start),\($0.delete),\($0.insert)" }.joined(separator: ";")
+    }
+    /// The parts, put into the typed text: this must give the final text.
+    func patched(_ typed: String, _ final: String) -> String {
+        var characters = Array(typed)
+        for fix in LiveTyper.fixes(from: typed, to: final).reversed() {
+            characters.replaceSubrange(fix.start..<(fix.start + fix.delete), with: fix.insert)
+        }
+        return String(characters)
+    }
+    check("equal texts have no changed part", parts("a b c", "a b c") == "")
+    check("words missing at the end are one part at the end", parts("a b", "a b c") == "3,0, c")
+    check("a changed word gives only its changed letters",
+          parts("send it to their team", "send it to there team") == "14,2,re")
+    check("changed neighbours with a space between them are one part",
+          parts("never mind, the rest", "never mind. The rest") == "10,3,. T")
+    let extra = "data we're live I had one. All right. Okay"
+    let extraParts = LiveTyper.fixes(from: extra, to: "I had one. Okay")
+    check("an extra phrase at the start and one inside are two parts",
+          extraParts.count == 2 && extraParts.first == LiveTyper.Fix(start: 0, delete: 16, insert: "")
+              && extraParts.map(\.delete).reduce(0, +) == 27 && patched(extra, "I had one. Okay") == "I had one. Okay")
+    check("the parts turn a text into a wholly different one",
+          patched("please send the report today", "Could you share it?") == "Could you share it?")
+    check("the parts turn an empty text into the final one", patched("", "a b") == "a b")
+    check("the parts turn a text into an empty one", patched("a b", "") == "")
+
+    // The end step fixes the parts inside the text where they are.
+    func ended(_ live: String, _ final: String, held: DictationKey? = nil)
+        -> (desk: Desk, typer: LiveTyper, ending: LiveTyper.Ending) {
+        let desk = Desk()
+        let typer = desk.typer()
+        typer.update(live, held: nil)
+        desk.backspaces = 0
+        return (desk, typer, typer.finish(with: final, held: held))
+    }
+    let heard = "I had one more thing, actually. So what I want to do is add proper animations. Okay, never mind."
+    var end = ended("data we're live. I'm giving away I had one more thing, actually. So what I want to do is add "
+                        + "proper animations. All right, there you go. Okay, never mind.", heard)
+    check("extra phrases are deleted where they are", end.desk.box == heard && end.ending == .done)
+    check("only the extra phrases are deleted", end.desk.backspaces == 58)
+    check("the cursor is back at the end", end.desk.caret == end.desk.box.count && end.desk.moves > 0)
+    check("the typer knows the new text", end.typer.typed == end.desk.box)
+    check("the note for the log has numbers only",
+          end.typer.endNote == "fixed 2 parts in place: deleted 58, typed 0, \(end.desk.moves) arrow keys")
+
+    end = ended("send it to their team", "send it to there team today")
+    check("a change inside is fixed and the missing end is handed back",
+          end.desk.box == "send it to there team" && end.ending == .add(" today", keys: 14))
+    check("the cursor is at the end for the rest", end.desk.caret == end.desk.box.count)
+
+    end = ended("send it to their team", "send it to there team today", held: .fn)
+    check("with a dictation key held nothing is fixed in place",
+          end.desk.moves == 0 && end.ending == .add("re team today", keys: 7) && end.desk.box == "send it to the")
+
+    let said = "please send the report to the team today"
+    let polished = "Could you share the report with everyone by this evening?"
+    end = ended(said, polished)
+    check("a wholly different text is replaced as before",
+          end.desk.moves == 0 && end.desk.box.isEmpty && end.ending == .add(polished, keys: said.count))
+    check("the note says why nothing was fixed in place",
+          end.typer.endNote?.hasPrefix("not fixed in place: ") == true)
+
+    func many(_ count: Int, _ letter: String) -> String {
+        (0..<count).map { "w\($0)\(letter) keep\($0) stay\($0)" }.joined(separator: " ")
+    }
+    end = ended(many(12, "x"), many(12, "y"))
+    check("twelve parts are fixed in place", end.desk.box == many(12, "y") && end.desk.backspaces == 12)
+    end = ended(many(13, "x"), many(13, "y"))
+    check("thirteen parts are too many to fix in place", end.desk.moves == 0)
+
+    end = ended("tell there café now", "tell their café now")
+    check("one arrow key per character, also for an accented letter",
+          end.desk.box == "tell their café now" && end.desk.caret == end.desk.box.count
+              && end.desk.moves == 18 && end.ending == .done)
+
+    end = ended("one too three for", "one two three four")
+    check("a letter missing inside the last word is put in without deleting",
+          end.desk.box == "one two three four" && end.ending == .done && end.desk.backspaces == 1
+              && end.desk.caret == end.desk.box.count)
+
+    let longOld = (0..<3000).map { "word\($0)" }.joined(separator: " ")
+    let longNew = (0..<3000).map { $0 == 7 ? "changed" : "word\($0)" }.joined(separator: " ")
+    check("very long texts give one part between their equal ends",
+          LiveTyper.fixes(from: longOld, to: longNew) == [LiveTyper.Fix(start: 42, delete: 5, insert: "changed")])
+    check("equal very long texts have no part", LiveTyper.fixes(from: longOld, to: longOld).isEmpty)
+
+    end = ended("a b", "a b")
+    check("equal texts leave no note", end.typer.endNote == nil && end.ending == .done)
 
     check("erasing the scrollback keeps the screen", screen("abc\u{1B}[3J").lines.first == "abc")
     check("a huge cursor move stops at the last row",
@@ -1481,6 +1589,49 @@ func runLogicChecks() -> Bool {
 
     print(failures == 0 ? "logic checks: PASS" : "logic checks: \(failures) FAILED")
     return failures == 0
+}
+
+// MARK: - Fix check (types into the text box in front)
+
+/// Types a sample text into the text box in front and runs the end step of a
+/// dictation on it, with two parts to fix inside the text and words to add at
+/// the end. It shows whether that app takes the arrow keys as plain cursor
+/// moves; extra words in a real dictation cannot be produced on demand. Run
+/// with `--fix-check`, then click into an empty text box.
+func runFixCheck() -> Never {
+    let live = "data we're live. I'm giving away I had one more thing, actually. All right, there you go. "
+        + "Okay, never mind, the animations are already there and they look"
+    let final = "I had one more thing, actually. Okay, never mind. The animations are already there and they look good."
+    guard AXIsProcessTrusted() else {
+        print("RESULT: FAIL (the app that runs this needs Accessibility access)")
+        exit(1)
+    }
+    print("Click into an empty text box. Typing starts in 3 seconds.")
+    sleep(3)
+    var world = LiveTyper.World.real
+    world.isTextBox = { true }
+    world.isNotTextBox = { false }
+    world.after = { delay, work in
+        usleep(useconds_t(delay * 1_000_000))
+        work()
+    }
+    let typer = LiveTyper(enabled: true, world: world)
+    typer.update(live, held: nil)
+    guard typer.typed == live else {
+        print("RESULT: FAIL (typed \(typer.typed.count) of \(live.count) characters)")
+        exit(1)
+    }
+    sleep(1)
+    switch typer.finish(with: final) {
+    case .add(let rest, _): Keys.type(rest)
+    case .done: break
+    case .unreachable:
+        print("RESULT: FAIL (the text box is out of reach)")
+        exit(1)
+    }
+    print(typer.endNote ?? "nothing was fixed in place")
+    print("The text box must now hold this, with the cursor at its end:\n\(final)")
+    exit(0)
 }
 
 // MARK: - Self-test (no microphone, no menu-bar item)
@@ -1677,19 +1828,31 @@ enum Keys {
         }
     }
 
-    /// How much longer the app in front may need to work through `deleted`
-    /// Backspace keys before a paste that follows them has happened.
-    static func settleTime(deleted: Int) -> TimeInterval {
-        Double(max(deleted, 0)) * 0.01
+    /// Moves the cursor by characters: left for a negative count, right for
+    /// a positive one. The events carry the two flags that a real arrow key
+    /// press has, so apps read them as plain arrow keys.
+    static func move(_ count: Int) {
+        let key = CGKeyCode(count < 0 ? kVK_LeftArrow : kVK_RightArrow)
+        for index in 0..<abs(count) {
+            post(key, flags: [.maskNumericPad, .maskSecondaryFn]) { _ in }
+            if index % 20 == 19 { usleep(5000) }
+        }
+    }
+
+    /// How much longer the app in front may need to work through `keys` keys
+    /// (Backspace, arrows, letters) before a paste that follows them has
+    /// happened.
+    static func settleTime(keys: Int) -> TimeInterval {
+        Double(max(keys, 0)) * 0.01
     }
 
     /// Whether a key event seen by a monitor is one this app sent. The mark is
-    /// the proof. In case a monitor ever gets an event without it, the two keys
+    /// the proof. In case a monitor ever gets an event without it, the keys
     /// this app sends also count for a quarter of a second after sending.
     static func isOurs(_ event: NSEvent) -> Bool {
         if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == tag { return true }
-        return (event.keyCode == UInt16(kVK_Space) || event.keyCode == UInt16(kVK_Delete))
-            && Date().timeIntervalSince(lastPost) < 0.25
+        let sent = [kVK_Space, kVK_Delete, kVK_LeftArrow, kVK_RightArrow].map { UInt16($0) }
+        return sent.contains(event.keyCode) && Date().timeIntervalSince(lastPost) < 0.25
     }
 
     /// Whether the keyboard is set to a Latin layout. With an input method
@@ -1700,12 +1863,12 @@ enum Keys {
         return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(value).takeUnretainedValue())
     }
 
-    /// Sends one key press and release. The flags are cleared so that a held
-    /// dictation key does not turn the key into a shortcut.
-    private static func post(_ key: CGKeyCode, prepare: (CGEvent) -> Void) {
+    /// Sends one key press and release. The flags are set, not added to, so
+    /// that a held dictation key does not turn the key into a shortcut.
+    private static func post(_ key: CGKeyCode, flags: CGEventFlags = [], prepare: (CGEvent) -> Void) {
         for keyDown in [true, false] {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: keyDown) else { continue }
-            event.flags = []
+            event.flags = flags
             event.setIntegerValueField(.eventSourceUserData, value: tag)
             prepare(event)
             event.post(tap: .cgAnnotatedSessionEventTap)
@@ -1727,6 +1890,8 @@ final class LiveTyper {
     struct World {
         var type: (String) -> Void
         var backspace: (Int) -> Void
+        /// Moves the cursor by characters; a negative count goes left.
+        var move: (Int) -> Void
         /// The app in front, or nil when that is this app or unknown.
         var frontApp: () -> pid_t?
         /// A text box has focus for sure.
@@ -1740,6 +1905,7 @@ final class LiveTyper {
         static let real = World(
             type: Keys.type,
             backspace: Keys.backspace,
+            move: Keys.move,
             frontApp: {
                 let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
                 return front == getpid() ? nil : front
@@ -1763,8 +1929,9 @@ final class LiveTyper {
     enum Ending: Equatable {
         /// The text box holds the final text.
         case done
-        /// `deleted` characters were deleted; this text is still to be added.
-        case add(String, deleted: Int)
+        /// This text is still to be added at the cursor. `keys` keys were
+        /// sent to get there (Backspace, arrows, letters).
+        case add(String, keys: Int)
         /// The typed words cannot be reached, so nothing was changed.
         case unreachable
     }
@@ -1774,6 +1941,8 @@ final class LiveTyper {
     /// The longest rest the end step types out letter by letter. A longer one
     /// is pasted, which is instant.
     static let maxTypedRest = 80
+    /// The most parts inside the text that the end step fixes where they are.
+    static let maxParts = 12
 
     private let enabled: Bool
     private let world: World
@@ -1787,6 +1956,9 @@ final class LiveTyper {
     /// The end step is typing out the rest of the final text.
     private var finishing = false
     private(set) var freeze = Freeze.none
+    /// What the end step did about parts inside the text, for the log.
+    /// Numbers only, never dictated text.
+    private(set) var endNote: String?
     /// The app the typing started in.
     private var app: pid_t?
     private var focusCheckedAt = Date.distantPast
@@ -1804,6 +1976,103 @@ final class LiveTyper {
         let delete = typed.count - common
         if let maxDelete, delete > maxDelete { return nil }
         return (delete, String(target.dropFirst(common)))
+    }
+
+    /// One part of the typed text that the final text has differently:
+    /// `delete` characters from `start` are replaced by `insert`.
+    struct Fix: Equatable {
+        let start: Int
+        let delete: Int
+        let insert: String
+    }
+
+    /// The parts of `typed` that `final` has differently, in order. The texts
+    /// are compared word by word, so words that are the same in both stay
+    /// untouched wherever they are. Changed neighbours with only spaces
+    /// between them count as one part, and each part is cut down to the
+    /// characters that really differ.
+    static func fixes(from typed: String, to final: String) -> [Fix] {
+        /// A text as runs of spaces and runs of other characters.
+        func runs(_ text: String) -> [[Character]] {
+            var runs: [[Character]] = []
+            for character in text {
+                if let last = runs.last?.last, last.isWhitespace == character.isWhitespace {
+                    runs[runs.count - 1].append(character)
+                } else {
+                    runs.append([character])
+                }
+            }
+            return runs
+        }
+        let old = runs(typed), new = runs(final)
+        // Very long texts are not compared run by run (the table below would
+        // be huge). What differs between their equal ends is one part.
+        guard old.count * new.count <= 4_000_000 else {
+            let from = Array(typed), to = Array(final)
+            let head = zip(from, to).prefix { $0 == $1 }.count
+            let tail = zip(from.dropFirst(head).reversed(), to.dropFirst(head).reversed()).prefix { $0 == $1 }.count
+            if from.count == to.count, head == from.count { return [] }
+            return [Fix(start: head, delete: from.count - head - tail, insert: String(to[head..<(to.count - tail)]))]
+        }
+        // common[i][j]: how many runs old[i...] and new[j...] share in order.
+        let width = new.count + 1
+        var common = [Int32](repeating: 0, count: (old.count + 1) * width)
+        for i in stride(from: old.count - 1, through: 0, by: -1) {
+            for j in stride(from: new.count - 1, through: 0, by: -1) {
+                common[i * width + j] = old[i] == new[j]
+                    ? common[(i + 1) * width + j + 1] + 1
+                    : max(common[(i + 1) * width + j], common[i * width + j + 1])
+            }
+        }
+        // Stretches that are the same in both, and stretches that differ.
+        var stretches: [(same: Bool, old: [Character], new: [Character])] = []
+        func add(same: Bool, old: [Character], new: [Character]) {
+            if let last = stretches.last, last.same == same {
+                stretches[stretches.count - 1].old += old
+                stretches[stretches.count - 1].new += new
+            } else {
+                stretches.append((same, old, new))
+            }
+        }
+        var i = 0, j = 0
+        while i < old.count || j < new.count {
+            if i < old.count, j < new.count, old[i] == new[j] {
+                add(same: true, old: old[i], new: new[j])
+                i += 1
+                j += 1
+            } else if j == new.count || (i < old.count && common[(i + 1) * width + j] >= common[i * width + j + 1]) {
+                add(same: false, old: old[i], new: [])
+                i += 1
+            } else {
+                add(same: false, old: [], new: new[j])
+                j += 1
+            }
+        }
+        // Spaces alone between two changed stretches join them into one.
+        var joined: [(same: Bool, old: [Character], new: [Character])] = []
+        for (index, stretch) in stretches.enumerated() {
+            let between = stretch.same && index > 0 && index < stretches.count - 1
+                && stretch.old.allSatisfy(\.isWhitespace)
+            if let last = joined.last, !last.same, between || !stretch.same {
+                joined[joined.count - 1].old += stretch.old
+                joined[joined.count - 1].new += stretch.new
+            } else {
+                joined.append((between ? false : stretch.same, stretch.old, stretch.new))
+            }
+        }
+        var fixes: [Fix] = []
+        var start = 0
+        for stretch in joined {
+            defer { start += stretch.old.count }
+            if stretch.same { continue }
+            let head = zip(stretch.old, stretch.new).prefix { $0 == $1 }.count
+            let tail = zip(stretch.old.dropFirst(head).reversed(), stretch.new.dropFirst(head).reversed())
+                .prefix { $0 == $1 }.count
+            let delete = stretch.old.count - head - tail
+            let insert = String(stretch.new[head..<(stretch.new.count - tail)])
+            if delete > 0 || !insert.isEmpty { fixes.append(Fix(start: start + head, delete: delete, insert: insert)) }
+        }
+        return fixes
     }
 
     /// The wait before the next letter when `backlog` letters are waiting. The
@@ -1880,18 +2149,74 @@ final class LiveTyper {
     /// The end of the dictation: makes the typed words match `final` as far as
     /// deleting goes, and says what is left to do. Letters still waiting are
     /// dropped; if they belong to `final` they come back as the rest to add.
-    func finish(with final: String) -> Ending {
+    func finish(with final: String, held: DictationKey? = nil) -> Ending {
         stop(.other)
         pending = []
         if final == typed { return .done }
-        guard freeze != .focus, let front = world.frontApp(), front == app, !world.isNotTextBox(),
-              let edit = Self.edit(from: typed, to: final, maxDelete: nil) else {
+        guard freeze != .focus, let front = world.frontApp(), front == app, !world.isNotTextBox() else {
             freeze = .focus
             return .unreachable
         }
+        let keys = fixInside(final, held: held)
+        guard let edit = Self.edit(from: typed, to: final, maxDelete: nil) else { return .unreachable }
         world.backspace(edit.delete)
         typed.removeLast(edit.delete)
-        return edit.insert.isEmpty ? .done : .add(edit.insert, deleted: edit.delete)
+        return edit.insert.isEmpty ? .done : .add(edit.insert, keys: keys + edit.delete)
+    }
+
+    /// The first part of the end step. The words typed live are Claude Code's
+    /// first guess; its final text sometimes drops or changes words far from
+    /// the end. Deleting everything from the first difference on would empty
+    /// most of the text box before the eyes of the user. So the parts that
+    /// differ inside the text are fixed where they are: the cursor goes there
+    /// with the arrow keys, only that part is deleted and typed again, and the
+    /// cursor comes back to the end. A part that reaches the end of the typed
+    /// text is left to `finish`. Returns the number of keys sent.
+    ///
+    /// Nothing is fixed in place when that saves less than half of the
+    /// deleting (a rephrasing shares few words with the typed text), when
+    /// there are many parts, or while a dictation key is down (with Fn held,
+    /// Left Arrow is Home).
+    private func fixInside(_ final: String, held: DictationKey?) -> Int {
+        let count = typed.count
+        let parts = Self.fixes(from: typed, to: final)
+        let inner = parts.filter { $0.start + $0.delete < count }
+        guard let first = inner.first else { return 0 }
+        let plain = count - zip(typed, final).prefix { $0 == $1 }.count
+        let inPlace = parts.reduce(0) { $0 + $1.delete }
+        guard held == nil else {
+            endNote = "not fixed in place: a dictation key is held"
+            return 0
+        }
+        guard inner.count <= Self.maxParts else {
+            endNote = "not fixed in place: \(inner.count) parts"
+            return 0
+        }
+        guard inPlace * 2 <= plain else {
+            endNote = "not fixed in place: it would delete \(inPlace) characters, the plain way \(plain)"
+            return 0
+        }
+        var characters = Array(typed)
+        var caret = count
+        var arrows = 0, deleted = 0, added = 0
+        for fix in inner.reversed() {
+            let end = fix.start + fix.delete
+            world.move(end - caret)
+            arrows += caret - end
+            world.backspace(fix.delete)
+            deleted += fix.delete
+            if !fix.insert.isEmpty { world.type(fix.insert) }
+            added += fix.insert.count
+            characters.replaceSubrange(fix.start..<end, with: fix.insert)
+            // The cursor is now after what was typed in.
+            caret = fix.start + fix.insert.count
+        }
+        let back = characters.count - (first.start + first.insert.count)
+        world.move(back)
+        arrows += back
+        typed = String(characters)
+        endNote = "fixed \(inner.count) parts in place: deleted \(deleted), typed \(added), \(arrows) arrow keys"
+        return arrows + deleted + added
     }
 
     /// Types out the rest that `finish` handed back, letter by letter, so the
@@ -2986,12 +3311,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.overlay.hide()
             }
         }
-        switch typer.finish(with: final) {
-        case .add(let rest, let deleted):
+        let ending = typer.finish(with: final, held: heldKey)
+        if let endNote = typer.endNote { log(endNote) }
+        switch ending {
+        case .add(let rest, let keys):
             if typer.typeRest(rest, held: heldKey) {
                 typedOut()
             } else {
-                paste(rest, full: final, note: note, dictation: dictation, settle: Keys.settleTime(deleted: deleted))
+                paste(rest, full: final, note: note, dictation: dictation, settle: Keys.settleTime(keys: keys))
             }
         case .unreachable:
             // The typed words are in another app or text box now, or the user
@@ -3410,6 +3737,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
 if CommandLine.arguments.contains("--logic-check") {
     exit(runLogicChecks() ? 0 : 1)
+}
+if CommandLine.arguments.contains("--fix-check") {
+    runFixCheck()
 }
 if CommandLine.arguments.contains("--selftest") {
     runSelfTest(approveTrust: CommandLine.arguments.contains("--approve-trust"))

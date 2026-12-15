@@ -72,6 +72,10 @@ pasted in one go when you release Fn. Some things to know about live typing:
   the way it changes your own typing (smart quotes, autocorrect).
 - If you press a key or click while speaking, the typing stops, and a box
   shows the full text at the end if anything is still missing.
+- The words typed while you speak are a first guess. When the final text
+  differs somewhere inside them (a word was dropped or changed), only that
+  part is deleted and typed again: the cursor runs there with the arrow keys
+  and comes back to the end. Wait until it is back before you type or click.
 - With Right ⌘ as the dictation key, the words appear when you release the
   key, because a letter typed while ⌘ is down could be taken as a shortcut.
   In hands-free mode they appear as you speak. Fn and Right ⌥ type as you
@@ -226,6 +230,11 @@ Self-test, which types text in place of speech and keeps the microphone off:
 ```
 ./build/ClaudeDictate.app/Contents/MacOS/ClaudeDictate --selftest
 ```
+
+`--logic-check` runs the checks that need neither Claude Code nor a
+microphone. `--fix-check` types a sample text into the text box you click
+into and fixes two parts inside it, to show whether that app takes the arrow
+keys as plain cursor moves.
 
 ## License
 
