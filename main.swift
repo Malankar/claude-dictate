@@ -1318,6 +1318,14 @@ func runLogicChecks() -> Bool {
 
     desk = Desk()
     typer = desk.typer()
+    typer.update("Hello", held: .rightOption)
+    typer.update("Hello there", held: .rightOption)
+    check("words are typed while Right ⌥ is held", desk.box == "Hello there")
+    typer.update("Hello their", held: .rightOption)
+    check("nothing is deleted while Right ⌥ is held", desk.box == "Hello there")
+
+    desk = Desk()
+    typer = desk.typer()
     typer.update("Hello", held: nil)
     typer.update("Hello नमस्ते", held: nil)
     typer.update("Hello again", held: nil)
@@ -1460,8 +1468,9 @@ func runLogicChecks() -> Bool {
     typer.update("a", held: nil)
     check("a long rest is left to the paste", !typer.typeRest(String(repeating: "x", count: 81), held: nil))
     check("a rest in another script is left to the paste", !typer.typeRest(" नमस्ते", held: nil))
-    check("a rest with Right ⌥ held is left to the paste", !typer.typeRest(" b", held: .rightOption))
+    check("a rest with Right ⌘ held is left to the paste", !typer.typeRest(" b", held: .rightCommand))
     check("a refused rest types nothing", desk.box == "a")
+    check("a rest with Right ⌥ held is typed out", typer.typeRest(" b", held: .rightOption) && desk.box == "a b")
 
     check("no deleting adds no wait before the clipboard is put back", Keys.settleTime(deleted: 0) == 0)
     check("each deleted character adds a hundredth of a second", abs(Keys.settleTime(deleted: 300) - 3) < 0.001)
@@ -1809,9 +1818,11 @@ final class LiveTyper {
     /// is the dictation key that is physically down, if any.
     func update(_ live: String, held: DictationKey?) {
         guard enabled, freeze == .none else { return }
-        // Whether apps honour cleared flags while ⌘ or ⌥ is down is not proven,
-        // and a letter with ⌘ is a shortcut. So the typing waits for the release.
-        if held == .rightCommand || held == .rightOption { return }
+        // A letter that an app takes together with a held ⌘ is a shortcut (⌘Q
+        // quits), and it is not proven that every app goes by the cleared flags
+        // of the key event. So with Right ⌘ the typing waits for the release.
+        // With Right ⌥ the worst case is a wrong character, so words are typed.
+        if held == .rightCommand { return }
         // Other scripts are not typed live: the screen model reads only Latin
         // text reliably, and one Backspace does not always delete one character.
         guard !Translator.needsTranslation(live),
@@ -1885,11 +1896,11 @@ final class LiveTyper {
 
     /// Types out the rest that `finish` handed back, letter by letter, so the
     /// end of the sentence flows like the words before it. False when the rest
-    /// should be pasted instead: it is long, in another script, or Right ⌘ or
-    /// Right ⌥ is still down.
+    /// should be pasted instead: it is long, in another script, or Right ⌘ is
+    /// still down.
     func typeRest(_ rest: String, held: DictationKey?) -> Bool {
         guard enabled, freeze != .focus, rest.count <= Self.maxTypedRest, !Translator.needsTranslation(rest),
-              held != .rightCommand, held != .rightOption else { return false }
+              held != .rightCommand else { return false }
         finishing = true
         pending = Array(rest)
         pump()
@@ -2875,7 +2886,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let dictation = recordingsStarted
         let typer = self.typer
         typer?.stop(.other)
-        if let typer { log("typed \(typer.typed.count) characters while speaking (\(typer.freeze))") }
+        if let typer {
+            log("typed \(typer.typed.count) characters while speaking (\(typer.freeze)), "
+                + "dictation key \(Settings.dictationKey.rawValue)")
+        }
         guard let text else {
             if let typed = typer?.typed, !typed.isEmpty {
                 // No transcript came, but the words were typed while they were spoken.

@@ -72,8 +72,10 @@ pasted in one go when you release Fn. Some things to know about live typing:
   the way it changes your own typing (smart quotes, autocorrect).
 - If you press a key or click while speaking, the typing stops, and a box
   shows the full text at the end if anything is still missing.
-- With Right ⌘ or Right ⌥ as the dictation key, the words appear when you
-  release the key. In hands-free mode they appear as you speak.
+- With Right ⌘ as the dictation key, the words appear when you release the
+  key, because a letter typed while ⌘ is down could be taken as a shortcut.
+  In hands-free mode they appear as you speak. Fn and Right ⌥ type as you
+  speak in both modes.
 - If you switch to another app while speaking, the typing stops. The words
   typed so far stay where they are, and a box shows the full text with a Copy
   button.

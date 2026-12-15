@@ -114,9 +114,12 @@ so the design still handles rewrites, within a limit.
 - A real key press or mouse click after the first typed word freezes the
   typer as "focus lost": the cursor may be anywhere, so the typed words are
   never touched again.
-- While Right ⌘ or Right ⌥ is physically held, nothing is typed; the typing
-  catches up on release. Whether every app honours cleared flags with those
-  keys down is not proven. With Fn held, words are typed.
+- While Right ⌘ is physically held, nothing is typed; the text arrives on
+  release. A letter that an app takes together with ⌘ is a shortcut, and it
+  is not proven that every app goes by the cleared flags of the key event.
+  With Fn or Right ⌥ held, words are typed. (0.9.0 also waited with Right ⌥,
+  which left people with that key without the feature; with ⌥ the worst case
+  is a wrong character.)
 - Nothing is typed live when the keyboard input source is not ASCII-capable
   (an input method such as Japanese or Pinyin would swallow the keys).
 - Typing uses `CGEvent` key events carrying the text
