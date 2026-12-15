@@ -22,6 +22,11 @@ that is built into Claude Code.
    code 2. That blocks the prompt, so it is never sent to a model.
 5. ClaudeDictate reads the file and pastes the text at your cursor.
 
+While you speak, Claude Code draws the words it hears into its hidden input
+box. ClaudeDictate rebuilds that hidden screen from the terminal output and
+types each new word at your cursor, letter by letter, so step 5 only has to
+add or fix what is still missing.
+
 Only the speech-to-text step runs. No agent runs and no tokens are used.
 
 ## Requirements
@@ -53,8 +58,30 @@ uninstalling.
 ## Use
 
 1. Click into any text box.
-2. Hold Fn. Wait for the red "Recording…" pill, then speak.
-3. Release Fn. The text appears at your cursor about a second later.
+2. Hold Fn. Wait for the red "Recording…" pill, then speak. The words are
+   typed at your cursor as you speak.
+3. Release Fn. About a second later the text is complete.
+
+"Type as you speak" in the menu turns the live typing off; the text is then
+pasted in one go when you release Fn. Some things to know about live typing:
+
+- Words are typed live only when macOS says for sure that a text box has
+  focus (or the app is a terminal). When it cannot tell, the text is pasted
+  when you release Fn, as before.
+- The words are typed as key presses, so the app you type in may change them
+  the way it changes your own typing (smart quotes, autocorrect).
+- If you press a key or click while speaking, the typing stops, and a box
+  shows the full text at the end if anything is still missing.
+- With Right ⌘ or Right ⌥ as the dictation key, the words appear when you
+  release the key. In hands-free mode they appear as you speak.
+- If you switch to another app while speaking, the typing stops. The words
+  typed so far stay where they are, and a box shows the full text with a Copy
+  button.
+- Text in other scripts (Devanagari, Tamil, …) is not typed live. It is pasted
+  at the end, as is a translation or a rephrasing, which replaces the live
+  words.
+- After about 2,500 characters in one dictation the live typing stops and the
+  rest is pasted at the end.
 
 For long dictations, use hands-free mode: double-tap Fn, speak as long as you
 like, then tap Fn once to stop. Hands-free recordings stop by themselves after

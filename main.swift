@@ -92,6 +92,12 @@ enum Settings {
         get { UserDefaults.standard.bool(forKey: "translateToEnglish") }
         set { UserDefaults.standard.set(newValue, forKey: "translateToEnglish") }
     }
+
+    /// Type the words into the text box while they are spoken. On unless turned off.
+    static var liveTyping: Bool {
+        get { UserDefaults.standard.object(forKey: "liveTyping") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "liveTyping") }
+    }
 }
 
 var hotKeyLabel: String { Settings.dictationKey.label }
@@ -137,6 +143,196 @@ func log(_ message: String) {
     }
 }
 
+// MARK: - Terminal screen model
+
+/// What the hidden terminal shows, rebuilt from the bytes Claude Code prints.
+/// Claude Code draws with cursor moves and partial redraws, so the bytes alone
+/// are not readable text. This applies the moves to a grid of cells, one
+/// character per cell, which is right for Latin text.
+struct TerminalScreen {
+    private enum Mode { case ground, escape, csi, osc, oscEscape, charset }
+
+    private let rows: Int
+    private let columns: Int
+    private var cells: [[Unicode.Scalar]]
+    private var row = 0
+    private var column = 0
+    /// The last column was just written: the next character goes to the next row.
+    private var wrapPending = false
+    private var mode = Mode.ground
+    private var parameters = ""
+    /// The start of a UTF-8 character whose other bytes have not arrived yet.
+    private var pending: [UInt8] = []
+
+    /// The level meter Claude Code draws after the last word while it records.
+    private static let levelMeter: ClosedRange<UInt32> = 0x2581...0x2588
+
+    init(rows: Int, columns: Int) {
+        self.rows = rows
+        self.columns = columns
+        cells = Array(repeating: Array(repeating: " ", count: columns), count: rows)
+    }
+
+    mutating func reset() {
+        self = TerminalScreen(rows: rows, columns: columns)
+    }
+
+    /// Applies terminal output. A read can end in the middle of a character or
+    /// an escape sequence, so both are carried over to the next call.
+    mutating func feed(_ bytes: [UInt8]) {
+        pending += bytes
+        var index = 0
+        while index < pending.count {
+            let lead = pending[index]
+            let length = lead < 0x80 ? 1 : lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 0
+            if length == 0 {  // A stray continuation byte.
+                index += 1
+                continue
+            }
+            if index + length > pending.count { break }
+            var value = length == 1 ? UInt32(lead) : UInt32(lead) & (0xFF >> UInt32(length + 1))
+            for offset in 1..<length { value = value << 6 | UInt32(pending[index + offset] & 0x3F) }
+            if let scalar = Unicode.Scalar(value) { handle(scalar) }
+            index += length
+        }
+        pending.removeFirst(index)
+    }
+
+    private mutating func handle(_ scalar: Unicode.Scalar) {
+        switch mode {
+        case .ground:
+            switch scalar.value {
+            case 0x1B: mode = .escape
+            case 0x0D: moveTo(row: row, column: 0)
+            case 0x0A: lineFeed()
+            case 0x08: moveTo(row: row, column: column - 1)
+            case 0..<0x20, 0x7F: break
+            default: put(scalar)
+            }
+        case .escape:
+            switch scalar {
+            case "[":
+                mode = .csi
+                parameters = ""
+            case "]": mode = .osc
+            case "(", ")": mode = .charset
+            default: mode = .ground
+            }
+        case .csi:
+            switch scalar.value {
+            case 0x40...0x7E:
+                mode = .ground
+                control(scalar)
+            case 0x20...0x3F: parameters.unicodeScalars.append(scalar)
+            default: mode = .ground
+            }
+        case .osc:
+            if scalar.value == 0x07 { mode = .ground } else if scalar.value == 0x1B { mode = .oscEscape }
+        case .oscEscape, .charset:
+            mode = .ground
+        }
+    }
+
+    private mutating func put(_ scalar: Unicode.Scalar) {
+        if wrapPending {
+            column = 0
+            lineFeed()
+        }
+        cells[row][column] = scalar
+        if column == columns - 1 { wrapPending = true } else { column += 1 }
+    }
+
+    private mutating func lineFeed() {
+        wrapPending = false
+        if row == rows - 1 {
+            cells.removeFirst()
+            cells.append(Array(repeating: " ", count: columns))
+        } else {
+            row += 1
+        }
+    }
+
+    private mutating func moveTo(row newRow: Int, column newColumn: Int) {
+        row = min(max(newRow, 0), rows - 1)
+        column = min(max(newColumn, 0), columns - 1)
+        wrapPending = false
+    }
+
+    private mutating func clear(row target: Int, from start: Int, through end: Int) {
+        guard start <= end else { return }
+        for index in start...end { cells[target][index] = " " }
+    }
+
+    /// One control sequence. Cursor moves and erasing change the grid; colours,
+    /// modes and everything else do not.
+    private mutating func control(_ final: Unicode.Scalar) {
+        if let first = parameters.unicodeScalars.first, "?<>=".unicodeScalars.contains(first) { return }
+        let numbers = parameters.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
+        let first = numbers.first ?? 0
+        // No move is longer than the grid; the cap also keeps the sums below in range.
+        let count = min(max(first, 1), max(rows, columns))
+        switch final {
+        case "A": moveTo(row: row - count, column: column)
+        case "B": moveTo(row: row + count, column: column)
+        case "C": moveTo(row: row, column: column + count)
+        case "D": moveTo(row: row, column: column - count)
+        case "G": moveTo(row: row, column: count - 1)
+        case "H", "f": moveTo(row: count - 1, column: min(max(numbers.count > 1 ? numbers[1] : 1, 1), columns) - 1)
+        case "K":
+            switch first {
+            case 0: clear(row: row, from: column, through: columns - 1)
+            case 1: clear(row: row, from: 0, through: column)
+            default: clear(row: row, from: 0, through: columns - 1)
+            }
+        case "J":
+            switch first {
+            case 0:
+                clear(row: row, from: column, through: columns - 1)
+                for below in (row + 1)..<max(rows, row + 1) { clear(row: below, from: 0, through: columns - 1) }
+            case 1:
+                clear(row: row, from: 0, through: column)
+                for above in 0..<row { clear(row: above, from: 0, through: columns - 1) }
+            case 2:
+                for every in 0..<rows { clear(row: every, from: 0, through: columns - 1) }
+            default: break  // 3 erases only the scrollback, which is not kept here.
+            }
+        default: break
+        }
+    }
+
+    /// Each row as text, without the spaces at its end.
+    var lines: [String] {
+        cells.map { cells in
+            var view = String.UnicodeScalarView(cells)
+            while view.last == " " { view.removeLast() }
+            return String(view)
+        }
+    }
+
+    /// The text in Claude Code's input box, and whether a recording is running.
+    /// The box is between the last two rule rows. Its first line starts with
+    /// the prompt mark and wrapped lines are indented two columns; lines wrap
+    /// at spaces, so they are joined with one space. While Claude Code records,
+    /// a level meter follows the last word, and that is the only time the text
+    /// in the box is the live transcript.
+    func inputBox() -> (text: String, recording: Bool)? {
+        let lines = self.lines
+        let rules = lines.indices.filter { lines[$0].hasPrefix(String(repeating: "─", count: 20)) }
+        guard rules.count >= 2 else { return nil }
+        let box = lines[(rules[rules.count - 2] + 1)..<rules[rules.count - 1]]
+        guard let first = box.first, first.hasPrefix("❯") else { return nil }
+        var parts = [String(first.dropFirst(2))]
+        parts += box.dropFirst().map { $0.hasPrefix("  ") ? String($0.dropFirst(2)) : $0 }
+        var text = parts.filter { !$0.isEmpty }.joined(separator: " ")
+        var recording = false
+        if let last = text.unicodeScalars.last, Self.levelMeter.contains(last.value) {
+            recording = true
+            text.unicodeScalars.removeLast()
+        }
+        return (text.trimmingCharacters(in: .whitespaces), recording)
+    }
+}
+
 // MARK: - Hidden Claude Code session
 
 enum SessionState: Equatable {
@@ -167,6 +363,11 @@ final class ClaudeSession {
     var onTranscript: ((String?) -> Void)?
     /// Called on the main queue with a problem the user should know about.
     var onNotice: ((String) -> Void)?
+    /// Called on the main queue while recording, each time the words Claude Code
+    /// shows in its input box change. The text is everything heard so far.
+    var onLiveText: ((String) -> Void)?
+    /// What the input box showed just before `submitTyped` pressed Enter.
+    private(set) var promptRead: String?
 
     /// The `claude` program the session runs, once it has been found.
     private(set) var claudePath: String?
@@ -176,6 +377,12 @@ final class ClaudeSession {
     private var pid: pid_t = 0
     private var readSource: DispatchSourceRead?
     private var screen = Data()
+    /// The pseudo-terminal's size, and the same screen rebuilt cell by cell.
+    private static let rows = 30
+    private static let columns = 110
+    private var terminal = TerminalScreen(rows: rows, columns: columns)
+    /// The live text last reported for the current recording.
+    private var liveText = ""
     private var lastOutput = Date()
     private var startedAt = Date()
     private var startTimer: Timer?
@@ -205,6 +412,7 @@ final class ClaudeSession {
         reachedReady = false
         answeredImports = false
         screen.removeAll()
+        terminal.reset()
         do {
             try prepareFiles()
         } catch {
@@ -361,7 +569,7 @@ final class ClaudeSession {
         let cwd = strdup(sessionDir.path)
 
         var fd: Int32 = -1
-        var size = winsize(ws_row: 30, ws_col: 110, ws_xpixel: 0, ws_ypixel: 0)
+        var size = winsize(ws_row: UInt16(Self.rows), ws_col: UInt16(Self.columns), ws_xpixel: 0, ws_ypixel: 0)
         let child = forkpty(&fd, nil, nil, &size)
         if child == 0 {
             _ = chdir(cwd)
@@ -436,14 +644,25 @@ final class ClaudeSession {
             if count > 0 {
                 screen.append(contentsOf: buffer[0..<count])
                 if screen.count > 24000 { screen.removeFirst(screen.count - 24000) }
+                terminal.feed(Array(buffer[0..<count]))
                 lastOutput = Date()
             } else if count < 0 && (errno == EAGAIN || errno == EINTR) {
+                reportLiveText()
                 return
             } else {
                 processExited()
                 return
             }
         }
+    }
+
+    /// Passes on the words in the input box while a recording runs. The box
+    /// counts only while Claude Code draws its level meter there: at any other
+    /// time it holds a placeholder or a prompt, not the live transcript.
+    private func reportLiveText() {
+        guard state == .recording, let box = terminal.inputBox(), box.recording, box.text != liveText else { return }
+        liveText = box.text
+        onLiveText?(box.text)
     }
 
     private func processExited() {
@@ -515,6 +734,7 @@ final class ClaudeSession {
 
     private func startRecording() {
         try? fm.removeItem(at: transcriptURL)
+        liveText = ""
         state = .recording
         // Space goes out once the input box is empty, so that is when the
         // recording really starts.
@@ -623,6 +843,7 @@ final class ClaudeSession {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 + Double(index) * 0.01) { self.write(piece) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.1 + Double(pieces.count) * 0.01) {
+            self.promptRead = self.terminal.inputBox()?.text
             self.write("\r")
             self.stopSentAt = Date()
             self.awaitTranscript(enterFallback: nil, timeout: 10)
@@ -967,6 +1188,292 @@ final class Updater {
     }
 }
 
+// MARK: - Logic checks (no Claude Code, no microphone)
+
+/// Checks the parts that need no session: the screen model and the typing
+/// plan. Prints one line per failed check. Run with `--logic-check`.
+func runLogicChecks() -> Bool {
+    var failures = 0
+    func check(_ name: String, _ passed: Bool) {
+        if !passed {
+            failures += 1
+            print("FAIL: \(name)")
+        }
+    }
+    let rule = String(repeating: "─", count: 110)
+    let grey = "\u{1B}[38;2;153;153;153m"
+    let colour = "\u{1B}[38;2;82;224;132m"
+    let plain = "\u{1B}[39m"
+    /// A screen like Claude Code's: header, rule, input box, rule, footer,
+    /// with the cursor left at the start of the box text.
+    func frame(_ box: [String]) -> String {
+        "Claude Code\r\n\(rule)\r\r\n" + box.joined(separator: "\r\n") + "\r\n\(rule)\r\r\n  auto mode\r\r\n"
+            + "\u{1B}[2C\u{1B}[\(box.count + 2)A"
+    }
+    func screen(_ text: String) -> TerminalScreen {
+        var screen = TerminalScreen(rows: 30, columns: 110)
+        screen.feed(Array(text.utf8))
+        return screen
+    }
+
+    // Two words appended the way Claude Code draws them while recording.
+    let twoWords = frame(["❯\u{A0}"])
+        + "\(grey)Hello.\(colour)▃\(plain)\r\r\n\r\n\r\n\u{1B}[8C\u{1B}[3A"
+        + "\u{1B}[8D\u{1B}[3B\r\u{1B}[8C\u{1B}[3A\(grey) Can\(colour)▅\(plain)\r\r\n\r\n\r\n\u{1B}[12C\u{1B}[3A"
+    let whole = screen(twoWords)
+    check("appended words are read from the box", whole.inputBox()?.text == "Hello. Can")
+    check("a level meter marks the box as recording", whole.inputBox()?.recording == true)
+
+    var byByte = TerminalScreen(rows: 30, columns: 110)
+    for byte in Array(twoWords.utf8) { byByte.feed([byte]) }
+    check("bytes fed one at a time give the same screen", !whole.lines.isEmpty && byByte.lines == whole.lines)
+
+    let placeholder = screen(frame(["❯\u{A0}Try \"edit\""]))
+    check("a box with no level meter is not recording", placeholder.inputBox()?.recording == false)
+    check("a box with no level meter still gives its text", placeholder.inputBox()?.text == "Try \"edit\"")
+
+    let wrapped = screen(frame(["❯\u{A0}one", "  two", "  three▃"]))
+    check("wrapped lines are joined with one space", wrapped.inputBox()?.text == "one two three")
+    let meterAlone = screen(frame(["❯\u{A0}one", "  ▃"]))
+    check("a level meter alone on a line leaves no trailing space", meterAlone.inputBox()?.text == "one")
+
+    let scrolled = screen(String(repeating: "line\r\n", count: 40) + frame(["❯\u{A0}after▂"]))
+    check("the screen keeps 30 rows after scrolling", scrolled.lines.count == 30)
+    check("the box is found after the screen scrolled", scrolled.inputBox()?.text == "after")
+
+    check("erase to end of line", screen("abcdef\r\u{1B}[3C\u{1B}[K").lines.first == "abc")
+    check("erase the whole display", screen("abc\r\nxyz\u{1B}[2J").lines == Array(repeating: "", count: 30))
+    check("cursor position and column", screen("\u{1B}[2;3Hx\u{1B}[1;5Hy\u{1B}[2Gz").lines.prefix(2) == [" z  y", "  x"])
+    check("titles and character sets are skipped", screen("\u{1B}]0;✳ Claude\u{07}a\u{1B}(Bb\u{1B}[?25lc").lines.first == "abc")
+    check("a full row wraps only when the next character comes",
+          screen(String(repeating: "x", count: 110) + "\r\ny").lines.prefix(3) == [String(repeating: "x", count: 110), "y", ""])
+    check("no rule rows means no box", screen("just text").inputBox() == nil)
+
+    // The typing plan: how many characters to delete from the end of what was
+    // typed, and what to type after that.
+    func plan(_ typed: String, _ target: String, limit: Int? = 40) -> String {
+        guard let edit = LiveTyper.edit(from: typed, to: target, maxDelete: limit) else { return "none" }
+        return "\(edit.delete)|\(edit.insert)"
+    }
+    check("the first word is typed whole", plan("", "Hello.") == "0|Hello.")
+    check("a new word is added", plan("a b", "a b c") == "0| c")
+    check("the same text needs nothing", plan("a b", "a b") == "0|")
+    check("a changed last word is deleted and typed again", plan("send to pria", "send to Priya") == "4|Priya")
+    check("a shorter text only deletes", plan("hello world", "hello") == "6|")
+    check("an accented letter counts as one character", plan("cafe\u{301} x", "cafe\u{301} y") == "1|y")
+    let fifty = String(repeating: "x", count: 50)
+    check("a change of more than the limit is refused", plan(fifty, "y") == "none")
+    check("a change of exactly the limit is allowed", plan(String(repeating: "x", count: 40), "") == "40|")
+    check("with no limit a long change is allowed", plan(fifty, "y", limit: nil) == "50|y")
+
+    // The typer against a pretend app: `box` is the text box it types into.
+    final class Desk {
+        var box = ""
+        var app: pid_t? = 1
+        var textBox = true
+        var noTextBox = false
+        var ascii = true
+        var backspaces = 0
+        /// With `stepped` on, waits are kept here until `step` or `run` lets
+        /// them pass. Otherwise time passes at once.
+        var stepped = false
+        var waits: [(delay: TimeInterval, work: () -> Void)] = []
+        func typer(enabled: Bool = true) -> LiveTyper {
+            LiveTyper(enabled: enabled, world: LiveTyper.World(
+                type: { self.box += $0 },
+                backspace: {
+                    self.backspaces += $0
+                    self.box.removeLast(min($0, self.box.count))
+                },
+                frontApp: { self.app },
+                isTextBox: { self.textBox },
+                isNotTextBox: { self.noTextBox },
+                asciiInput: { self.ascii },
+                after: { delay, work in
+                    if self.stepped { self.waits.append((delay, work)) } else { work() }
+                }))
+        }
+        func step() {
+            if !waits.isEmpty { waits.removeFirst().work() }
+        }
+        func run() {
+            while !waits.isEmpty { step() }
+        }
+    }
+    var desk = Desk()
+    var typer = desk.typer()
+    typer.update("Hello.", held: nil)
+    typer.update("Hello. Can", held: .fn)
+    check("words are typed as they come", desk.box == "Hello. Can" && typer.typed == "Hello. Can")
+    check("the same final text ends with nothing to do", typer.finish(with: "Hello. Can") == .done)
+    check("words missing at the end are handed back to paste",
+          typer.finish(with: "Hello. Can you?") == .add(" you?", deleted: 0))
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("Hello", held: .rightCommand)
+    check("nothing is typed while Right ⌘ is held", desk.box == "")
+    typer.update("Hello there", held: nil)
+    check("typing catches up when the key is released", desk.box == "Hello there")
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("Hello", held: nil)
+    typer.update("Hello नमस्ते", held: nil)
+    typer.update("Hello again", held: nil)
+    check("text in another script stops the typing", desk.box == "Hello")
+
+    desk = Desk()
+    desk.textBox = false
+    typer = desk.typer()
+    typer.update("Hello", held: nil)
+    check("nothing is typed unless a text box has focus for sure", desk.box == "" && typer.typed == "")
+
+    desk = Desk()
+    desk.ascii = false
+    typer = desk.typer()
+    typer.update("Hello", held: nil)
+    check("nothing is typed with a non-Latin input source", desk.box == "")
+
+    desk = Desk()
+    typer = desk.typer(enabled: false)
+    typer.update("Hello", held: nil)
+    check("nothing is typed when the setting is off", desk.box == "")
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("one", held: nil)
+    desk.app = 2
+    typer.update("one two", held: nil)
+    check("typing stops when another app comes to the front", desk.box == "one")
+    check("after an app change the end step touches nothing",
+          typer.finish(with: "one two") == .unreachable && desk.box == "one")
+    desk.app = 1
+    check("an app change is not forgotten", typer.finish(with: "one two") == .unreachable)
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("send to pria", held: nil)
+    typer.update("send to Priya", held: nil)
+    check("a changed word is fixed while no key is held", desk.box == "send to Priya")
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("send to pria", held: .fn)
+    typer.update("send to Priya", held: .fn)
+    typer.update("send to Priya now", held: .fn)
+    check("nothing is deleted while a key is held", desk.box == "send to pria")
+    check("the end step fixes what differs",
+          typer.finish(with: "send to Priya now") == .add("Priya now", deleted: 4) && desk.box == "send to ")
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("hello world", held: nil)
+    check("a shorter final text is cut back", typer.finish(with: "hello") == .done && desk.box == "hello")
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.disturbed()
+    typer.update("one", held: nil)
+    check("a click before any word does not stop the typing", desk.box == "one")
+    typer.disturbed()
+    typer.update("one two", held: nil)
+    check("the user's own key or click stops the typing", desk.box == "one")
+    check("after the user's own input nothing is deleted",
+          typer.finish(with: "uno") == .unreachable && desk.box == "one")
+    check("the same final text is done even after the user's own input", typer.finish(with: "one") == .done)
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("one", held: nil)
+    desk.noTextBox = true
+    check("no text box at the end means nothing is deleted", typer.finish(with: "two") == .unreachable)
+
+    // Letters come one by one, at a pace that follows how much is waiting.
+    check("a short word is typed at an easy pace", LiveTyper.delay(backlog: 1) == 0.028 && LiveTyper.delay(backlog: 6) == 0.028)
+    check("a medium backlog is typed within 0.18 s", abs(LiveTyper.delay(backlog: 9) - 0.02) < 0.0001)
+    check("a long backlog is typed fast", LiveTyper.delay(backlog: 30) == 0.006 && LiveTyper.delay(backlog: 1000) == 0.006)
+
+    desk = Desk()
+    desk.stepped = true
+    typer = desk.typer()
+    typer.update("Hello", held: nil)
+    check("the first letter is typed at once", desk.box == "H" && typer.typed == "H")
+    check("the next letter waits", desk.waits.count == 1 && (0.004...0.036).contains(desk.waits.first?.delay ?? 0))
+    desk.step()
+    check("one letter is typed per step", desk.box == "He" && desk.waits.count == 1)
+    typer.update("Hello there", held: nil)
+    check("a new word joins the waiting letters without a second timer", desk.waits.count == 1)
+    desk.run()
+    check("all letters arrive in order", desk.box == "Hello there" && typer.typed == "Hello there")
+
+    desk = Desk()
+    desk.stepped = true
+    typer = desk.typer()
+    typer.update("abc def", held: .fn)
+    typer.update("abc xyz", held: .fn)
+    desk.run()
+    check("a change in letters not typed yet needs no deleting", desk.box == "abc xyz" && desk.backspaces == 0)
+
+    desk = Desk()
+    desk.stepped = true
+    typer = desk.typer()
+    typer.update("Hello there", held: nil)
+    check("the end step takes over the letters still waiting",
+          typer.finish(with: "Hello there") == .add("ello there", deleted: 0))
+    desk.run()
+    check("letters dropped at the end are not typed later", desk.box == "H")
+    check("a short rest is typed out, not pasted", typer.typeRest("ello there", held: nil))
+    desk.run()
+    check("the typed rest completes the text", desk.box == "Hello there")
+
+    desk = Desk()
+    desk.stepped = true
+    typer = desk.typer()
+    typer.update("one two", held: nil)
+    desk.app = 2
+    desk.run()
+    check("waiting letters are dropped when another app comes to the front", desk.box == "o")
+    check("and the end step then touches nothing", typer.finish(with: "one two") == .unreachable)
+
+    desk = Desk()
+    desk.stepped = true
+    typer = desk.typer()
+    typer.update("one two", held: nil)
+    typer.disturbed()
+    desk.run()
+    check("waiting letters are dropped after the user's own input", desk.box == "o")
+
+    desk = Desk()
+    desk.stepped = true
+    typer = desk.typer()
+    typer.update("a", held: nil)
+    _ = typer.finish(with: "a bcd")
+    check("the rest starts at once", typer.typeRest(" bcd", held: nil) && desk.box == "a ")
+    typer.disturbed()
+    check("the user's own input during the rest types it all at once", desk.box == "a bcd")
+    desk.run()
+    check("and nothing is typed twice", desk.box == "a bcd")
+
+    desk = Desk()
+    typer = desk.typer()
+    typer.update("a", held: nil)
+    check("a long rest is left to the paste", !typer.typeRest(String(repeating: "x", count: 81), held: nil))
+    check("a rest in another script is left to the paste", !typer.typeRest(" नमस्ते", held: nil))
+    check("a rest with Right ⌥ held is left to the paste", !typer.typeRest(" b", held: .rightOption))
+    check("a refused rest types nothing", desk.box == "a")
+
+    check("no deleting adds no wait before the clipboard is put back", Keys.settleTime(deleted: 0) == 0)
+    check("each deleted character adds a hundredth of a second", abs(Keys.settleTime(deleted: 300) - 3) < 0.001)
+
+    check("erasing the scrollback keeps the screen", screen("abc\u{1B}[3J").lines.first == "abc")
+    check("a huge cursor move stops at the last row",
+          screen("\u{1B}[9223372036854775807Bx").lines.last == "x")
+
+    print(failures == 0 ? "logic checks: PASS" : "logic checks: \(failures) FAILED")
+    return failures == 0
+}
+
 // MARK: - Self-test (no microphone, no menu-bar item)
 
 func runSelfTest(approveTrust: Bool) -> Never {
@@ -976,10 +1483,14 @@ func runSelfTest(approveTrust: Bool) -> Never {
         .joined(separator: " ")
     let phrases = ["self test one", long, "second phrase here"]
     var captured: [String?] = []
+    // What the screen model read from the input box for each phrase.
+    var read: [String?] = []
     let session = ClaudeSession(voiceEnabled: false)
     session.onTranscript = { text in
         print("captured: \(text ?? "<nothing>")")
         captured.append(text)
+        if session.promptRead != text { print("read from the screen: \(session.promptRead ?? "<nothing>")") }
+        read.append(session.promptRead)
     }
     session.onState = { state in
         switch state {
@@ -995,7 +1506,7 @@ func runSelfTest(approveTrust: Bool) -> Never {
             if captured.count < phrases.count {
                 session.submitTyped(phrases[captured.count])
             } else {
-                let passed = captured == phrases.map { Optional($0) }
+                let passed = captured == phrases.map { Optional($0) } && read == captured
                 print(passed ? "RESULT: PASS" : "RESULT: FAIL")
                 session.stop()
                 exit(passed ? 0 : 1)
@@ -1068,6 +1579,8 @@ enum Focus {
     static func focusedRole() -> (role: String?, editable: Bool, nothingFocused: Bool) {
         guard let front = NSWorkspace.shared.frontmostApplication else { return (nil, false, false) }
         let app = AXUIElementCreateApplication(front.processIdentifier)
+        // An app that is busy must not hold up the key handling for long.
+        AXUIElementSetMessagingTimeout(app, 0.5)
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
         if result == .noValue { return (nil, false, true) }
@@ -1098,6 +1611,335 @@ enum Focus {
         }
         guard let role = focus.role else { return false }
         return notText.contains(role)
+    }
+
+    /// Terminals. The whole window takes typing, and several of them report no
+    /// focus at all, so they count as a text box by name.
+    private static let terminals: Set<String> = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+        "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "dev.warp.Warp-Stable", "co.zeit.hyper",
+    ]
+
+    /// True only when a text box has focus for sure. Typing letters one by one
+    /// needs this stronger answer than a paste does: on a list or a web page,
+    /// a paste does nothing, but typed letters can fire the app's shortcuts.
+    static func surelyTextBox() -> Bool {
+        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let bundle, terminals.contains(bundle) { return true }
+        let focus = focusedRole()
+        if focus.editable { return true }
+        if let role = focus.role, ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
+            return true
+        }
+        log("live typing off: no text box known to have focus (\(bundle ?? "unknown app"), role \(focus.role ?? "none"))")
+        return false
+    }
+}
+
+// MARK: - Typing as you speak
+
+/// Key events this app sends to the app in front.
+enum Keys {
+    /// Marks the events as ours, so the app's own key monitor can skip them.
+    static let tag: Int64 = 0x434C_4454
+    private static let source = CGEventSource(stateID: .privateState)
+    private static var lastPost = Date.distantPast
+
+    /// Types text as key events that carry the characters themselves, so the
+    /// keyboard layout does not matter. A key event holds at most 20 UTF-16
+    /// units; longer text is cut off by some apps.
+    static func type(_ text: String) {
+        let units = Array(text.utf16)
+        var start = 0
+        while start < units.count {
+            var end = min(start + 20, units.count)
+            if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) { end -= 1 }
+            let piece = Array(units[start..<end])
+            post(CGKeyCode(kVK_Space)) { $0.keyboardSetUnicodeString(stringLength: piece.count, unicodeString: piece) }
+            start = end
+        }
+    }
+
+    static func backspace(_ count: Int) {
+        for index in 0..<max(count, 0) {
+            post(CGKeyCode(kVK_Delete)) { _ in }
+            // A long run of keys in one burst is dropped by some apps.
+            if index % 20 == 19 { usleep(5000) }
+        }
+    }
+
+    /// How much longer the app in front may need to work through `deleted`
+    /// Backspace keys before a paste that follows them has happened.
+    static func settleTime(deleted: Int) -> TimeInterval {
+        Double(max(deleted, 0)) * 0.01
+    }
+
+    /// Whether a key event seen by a monitor is one this app sent. The mark is
+    /// the proof. In case a monitor ever gets an event without it, the two keys
+    /// this app sends also count for a quarter of a second after sending.
+    static func isOurs(_ event: NSEvent) -> Bool {
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == tag { return true }
+        return (event.keyCode == UInt16(kVK_Space) || event.keyCode == UInt16(kVK_Delete))
+            && Date().timeIntervalSince(lastPost) < 0.25
+    }
+
+    /// Whether the keyboard is set to a Latin layout. With an input method
+    /// (Japanese, Pinyin, …) the typed keys would go through that method.
+    static func asciiInput() -> Bool {
+        guard let input = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let value = TISGetInputSourceProperty(input, kTISPropertyInputSourceIsASCIICapable) else { return true }
+        return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(value).takeUnretainedValue())
+    }
+
+    /// Sends one key press and release. The flags are cleared so that a held
+    /// dictation key does not turn the key into a shortcut.
+    private static func post(_ key: CGKeyCode, prepare: (CGEvent) -> Void) {
+        for keyDown in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: keyDown) else { continue }
+            event.flags = []
+            event.setIntegerValueField(.eventSourceUserData, value: tag)
+            prepare(event)
+            event.post(tap: .cgAnnotatedSessionEventTap)
+            lastPost = Date()
+        }
+        usleep(800)  // Apps drop keys that arrive in one burst.
+    }
+}
+
+/// Types the words of one dictation into the app in front while they are
+/// spoken, and keeps track of exactly what it typed. One per dictation.
+///
+/// It stops for the rest of the dictation ("freezes") whenever going on could
+/// put text in the wrong place or delete text it did not type. The end of the
+/// dictation then puts the text right, or offers it in the transcript box.
+final class LiveTyper {
+    /// Everything the typer does to, and asks about, the outside. The logic
+    /// checks swap in a pretend text box.
+    struct World {
+        var type: (String) -> Void
+        var backspace: (Int) -> Void
+        /// The app in front, or nil when that is this app or unknown.
+        var frontApp: () -> pid_t?
+        /// A text box has focus for sure.
+        var isTextBox: () -> Bool
+        /// No text box has focus for sure.
+        var isNotTextBox: () -> Bool
+        var asciiInput: () -> Bool
+        /// Runs the work after a wait, on the main queue.
+        var after: (TimeInterval, @escaping () -> Void) -> Void
+
+        static let real = World(
+            type: Keys.type,
+            backspace: Keys.backspace,
+            frontApp: {
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                return front == getpid() ? nil : front
+            },
+            isTextBox: Focus.surelyTextBox,
+            isNotTextBox: Focus.surelyNoTextBox,
+            asciiInput: Keys.asciiInput,
+            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) })
+    }
+
+    enum Freeze {
+        case none
+        /// The typed words may be out of reach: the app in front changed, no
+        /// text box has focus, or the user typed or clicked.
+        case focus
+        /// Any other reason; the words typed so far are still in place.
+        case other
+    }
+
+    /// How a dictation ends for the words typed live.
+    enum Ending: Equatable {
+        /// The text box holds the final text.
+        case done
+        /// `deleted` characters were deleted; this text is still to be added.
+        case add(String, deleted: Int)
+        /// The typed words cannot be reached, so nothing was changed.
+        case unreachable
+    }
+
+    /// The most characters a fix may delete while the recording still runs.
+    static let maxFix = 40
+    /// The longest rest the end step types out letter by letter. A longer one
+    /// is pasted, which is instant.
+    static let maxTypedRest = 80
+
+    private let enabled: Bool
+    private let world: World
+    /// Exactly what has been typed in this dictation and not deleted again.
+    private(set) var typed = ""
+    /// Letters accepted but not typed yet. Claude Code shows a whole word at a
+    /// time; typing it letter by letter makes the text flow instead of jump.
+    private var pending: [Character] = []
+    /// A wait for the next letter is running.
+    private var ticking = false
+    /// The end step is typing out the rest of the final text.
+    private var finishing = false
+    private(set) var freeze = Freeze.none
+    /// The app the typing started in.
+    private var app: pid_t?
+    private var focusCheckedAt = Date.distantPast
+
+    init(enabled: Bool, world: World = .real) {
+        self.enabled = enabled
+        self.world = world
+    }
+
+    /// How to turn `typed` into `target`: the number of characters to delete
+    /// from its end, and the text to type after that. Nil when more than
+    /// `maxDelete` characters would have to be deleted.
+    static func edit(from typed: String, to target: String, maxDelete: Int?) -> (delete: Int, insert: String)? {
+        let common = zip(typed, target).prefix { $0 == $1 }.count
+        let delete = typed.count - common
+        if let maxDelete, delete > maxDelete { return nil }
+        return (delete, String(target.dropFirst(common)))
+    }
+
+    /// The wait before the next letter when `backlog` letters are waiting. The
+    /// aim is to be through the backlog in 0.18 s, about the time until Claude
+    /// Code shows the next word, but never slower than a quick typist (0.028 s
+    /// a letter) and never faster than apps take keys reliably (0.006 s).
+    static func delay(backlog: Int) -> TimeInterval {
+        min(0.028, max(0.006, 0.18 / Double(max(backlog, 1))))
+    }
+
+    /// New live text from Claude Code: queues what is new for typing. `held`
+    /// is the dictation key that is physically down, if any.
+    func update(_ live: String, held: DictationKey?) {
+        guard enabled, freeze == .none else { return }
+        // Whether apps honour cleared flags while ⌘ or ⌥ is down is not proven,
+        // and a letter with ⌘ is a shortcut. So the typing waits for the release.
+        if held == .rightCommand || held == .rightOption { return }
+        // Other scripts are not typed live: the screen model reads only Latin
+        // text reliably, and one Backspace does not always delete one character.
+        guard !Translator.needsTranslation(live),
+              let edit = Self.edit(from: typed + String(pending), to: live, maxDelete: Self.maxFix) else {
+            freeze = .other
+            return
+        }
+        if edit.delete <= pending.count {
+            // Only letters not typed yet change, so nothing has to be deleted.
+            pending.removeLast(edit.delete)
+        } else {
+            // Typed letters must go. Not while a key is held, and only where
+            // the typing started.
+            let fromTyped = edit.delete - pending.count
+            pending = []
+            guard held == nil else {
+                freeze = .other
+                return
+            }
+            guard focusHolds() else {
+                freeze = .focus
+                return
+            }
+            world.backspace(fromTyped)
+            typed.removeLast(fromTyped)
+        }
+        pending += edit.insert
+        pump()
+    }
+
+    /// Stops taking new words for the rest of the dictation.
+    func stop(_ reason: Freeze) {
+        if freeze == .none { freeze = reason }
+    }
+
+    /// The user pressed a key or clicked. After that the cursor may be
+    /// anywhere, so words already typed are never touched again and waiting
+    /// letters are dropped. Before the first word it means nothing: people
+    /// click into a text box, then speak. While the end step types out the
+    /// rest, the rest is typed at once instead, as a paste would have been.
+    func disturbed() {
+        if finishing {
+            let rest = String(pending)
+            pending = []
+            if !rest.isEmpty {
+                world.type(rest)
+                typed += rest
+            }
+        } else if !typed.isEmpty {
+            freeze = .focus
+            pending = []
+        }
+    }
+
+    /// The end of the dictation: makes the typed words match `final` as far as
+    /// deleting goes, and says what is left to do. Letters still waiting are
+    /// dropped; if they belong to `final` they come back as the rest to add.
+    func finish(with final: String) -> Ending {
+        stop(.other)
+        pending = []
+        if final == typed { return .done }
+        guard freeze != .focus, let front = world.frontApp(), front == app, !world.isNotTextBox(),
+              let edit = Self.edit(from: typed, to: final, maxDelete: nil) else {
+            freeze = .focus
+            return .unreachable
+        }
+        world.backspace(edit.delete)
+        typed.removeLast(edit.delete)
+        return edit.insert.isEmpty ? .done : .add(edit.insert, deleted: edit.delete)
+    }
+
+    /// Types out the rest that `finish` handed back, letter by letter, so the
+    /// end of the sentence flows like the words before it. False when the rest
+    /// should be pasted instead: it is long, in another script, or Right ⌘ or
+    /// Right ⌥ is still down.
+    func typeRest(_ rest: String, held: DictationKey?) -> Bool {
+        guard enabled, freeze != .focus, rest.count <= Self.maxTypedRest, !Translator.needsTranslation(rest),
+              held != .rightCommand, held != .rightOption else { return false }
+        finishing = true
+        pending = Array(rest)
+        pump()
+        return true
+    }
+
+    /// Starts typing the waiting letters, unless a wait is already running.
+    private func pump() {
+        if !ticking && !pending.isEmpty { tick() }
+    }
+
+    /// Types one letter and waits for the next.
+    private func tick() {
+        ticking = false
+        guard !pending.isEmpty, freeze != .focus else {
+            pending = []
+            return
+        }
+        // The rest at the end goes where a paste would have gone, with no checks.
+        if !finishing && !focusHolds() {
+            freeze = .focus
+            pending = []
+            return
+        }
+        let letter = String(pending.removeFirst())
+        world.type(letter)
+        typed += letter
+        guard !pending.isEmpty else { return }
+        ticking = true
+        // A little unevenness reads as typing; an exact beat reads as a machine.
+        world.after(Self.delay(backlog: pending.count) * Double.random(in: 0.75...1.25)) { self.tick() }
+    }
+
+    /// Whether typing can go on in the app in front. The first word needs a
+    /// text box for sure. After that the app must stay in front, and about once
+    /// a second macOS is asked whether the focus has left the text box.
+    private func focusHolds() -> Bool {
+        guard let front = world.frontApp() else { return false }
+        if let app {
+            guard app == front else { return false }
+            if Date().timeIntervalSince(focusCheckedAt) > 1 {
+                focusCheckedAt = Date()
+                if world.isNotTextBox() { return false }
+            }
+            return true
+        }
+        guard world.asciiInput(), world.isTextBox() else { return false }
+        app = front
+        focusCheckedAt = Date()
+        return true
     }
 }
 
@@ -1552,6 +2394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var alertedFor: SessionState?
     private var copyItem: NSMenuItem!
     private var translateItem: NSMenuItem!
+    private var liveItem: NSMenuItem!
     private var lastTranscript = ""
     private var hotKeyRegistered = false
     private enum Mode { case idle, holding, handsFree }
@@ -1575,6 +2418,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shiftDirty = false
     /// Counts dictations the user started, so a late paste knows whether a newer one is running.
     private var recordingsStarted = 0
+    /// Types the current dictation as it is spoken. A new one is made for each dictation.
+    private var typer: LiveTyper?
+    /// Translate and rephrase calls still running. While one runs, a new
+    /// dictation is not typed live, so a late result can only replace its own text.
+    private var polishing = 0
     private let keyItem = NSMenuItem(title: "Dictation key", action: nil, keyEquivalent: "")
     private let keyMenu = NSMenu()
     private let handsFreeItem = NSMenuItem(title: "Hands-free key", action: nil, keyEquivalent: "")
@@ -1624,6 +2472,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         translateItem = NSMenuItem(title: "Translate to English", action: #selector(toggleTranslate), keyEquivalent: "")
         translateItem.target = self
         translateItem.state = Settings.translateToEnglish ? .on : .off
+        liveItem = NSMenuItem(title: "Type as you speak", action: #selector(toggleLiveTyping), keyEquivalent: "")
+        liveItem.target = self
+        liveItem.state = Settings.liveTyping ? .on : .off
         copyItem = NSMenuItem(title: "Copy last transcript", action: #selector(copyLast), keyEquivalent: "")
         copyItem.target = self
         copyItem.isEnabled = false
@@ -1649,13 +2500,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), keyItem, handsFreeItem, micItem, translateItem, copyItem, loginItem,
+        items += [.separator(), keyItem, handsFreeItem, micItem, translateItem, liveItem, copyItem, loginItem,
                   .separator(), versionLine, updateItem, feedbackItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
 
         session.onState = { [weak self] state in self?.render(state) }
         session.onTranscript = { [weak self] text in self?.deliver(text) }
+        session.onLiveText = { [weak self] text in
+            guard let self else { return }
+            self.typer?.update(text, held: self.heldKey)
+        }
         session.onNotice = { [weak self] message in
             self?.resultLine.title = "Last: \(message)"
             self?.overlay.show(message, color: .systemOrange, pulse: false, hideAfter: 4)
@@ -1721,13 +2576,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.flagsChanged(event)
         }
         // Any other key pressed while a dictation key is down means a shortcut, not a dictation.
-        let keys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
+        let keys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            // The words this app types while you speak are not your key presses.
+            if Keys.isOurs(event) { return }
+            self?.typer?.disturbed()
             // Shift with a letter is typing, not a rephrase tap.
             if self?.shiftDownAt != nil { self?.shiftDirty = true }
             self?.otherKeyUsed()
         }
-        monitors = [flags, keys].compactMap { $0 }
-        hotKeyRegistered = monitors.count == 2
+        // A click can move the cursor away from the words typed so far.
+        let clicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            [weak self] _ in self?.typer?.disturbed()
+        }
+        monitors = [flags, keys, clicks].compactMap { $0 }
+        hotKeyRegistered = flags != nil && keys != nil
         log("key monitors installed: \(hotKeyRegistered)")
         shownReadyHint = false
         render(session.state)
@@ -1775,6 +2637,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             shiftDownAt = nil
             if !shiftDirty && others.isEmpty && Date().timeIntervalSince(down) < tapMaxDuration {
                 rephraseNext.toggle()
+                // The rephrased text will replace these words, so stop adding to them.
+                if rephraseNext { typer?.stop(.other) }
                 log("rephrase \(rephraseNext ? "on" : "off") for this dictation")
                 overlay.show(recordingText, color: .systemRed, pulse: true)
             }
@@ -1882,6 +2746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recordingsStarted += 1
         rephraseNext = false
         shiftDownAt = nil
+        typer = LiveTyper(enabled: Settings.liveTyping && AXIsProcessTrusted() && polishing == 0)
     }
 
     private func stopHandsFree() {
@@ -1967,6 +2832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .transcribing:
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
         case .cancelling:
+            typer?.stop(.other)
             overlay.show("Too short. Hold \(hotKeyLabel) to talk, or double-tap for hands-free",
                          color: .systemGray, pulse: false, hideAfter: 2.5)
         case .ready:
@@ -2007,36 +2873,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let wantsRephrase = rephraseNext
         rephraseNext = false
         let dictation = recordingsStarted
+        let typer = self.typer
+        typer?.stop(.other)
+        if let typer { log("typed \(typer.typed.count) characters while speaking (\(typer.freeze))") }
         guard let text else {
+            if let typed = typer?.typed, !typed.isEmpty {
+                // No transcript came, but the words were typed while they were spoken.
+                lastTranscript = typed
+                copyItem.isEnabled = true
+                resultLine.title = "Last: typed \(typed.count) characters"
+                overlay.hide()
+                return
+            }
             resultLine.title = "Last: no speech captured"
             overlay.show("No speech captured", color: .systemGray, pulse: false, hideAfter: 1.8)
             return
         }
         // Shift was tapped during the recording: paste a polished version instead.
         if wantsRephrase {
-            rephrase(text, dictation: dictation)
+            rephrase(text, dictation: dictation, typer: typer)
             return
         }
         // English (no letters beyond the Latin ranges) is pasted at once, untouched.
         guard Settings.translateToEnglish, Translator.needsTranslation(text),
               let claude = session.claudePath else {
-            paste(text, dictation: dictation)
+            place(text, dictation: dictation, typer: typer)
             return
         }
         resultLine.title = "Last: translating…"
         overlay.show("Translating…", color: .systemYellow, pulse: true)
         let started = Date()
+        polishing += 1
         DispatchQueue.global().async {
             let english = Translator.translate(text, claude: claude)
             DispatchQueue.main.async {
+                self.polishing -= 1
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
                 if let english {
                     log("translated \(text.count) characters to \(english.count) in \(seconds)s")
-                    self.paste(english, dictation: dictation)
+                    self.place(english, dictation: dictation, typer: typer)
                 } else {
                     // Never lose the dictation: paste what was said instead.
                     log("translation failed after \(seconds)s; pasting the original")
-                    self.paste(text, note: "Translation failed, pasted original", dictation: dictation)
+                    self.place(text, note: "Translation failed, pasted original", dictation: dictation, typer: typer)
                 }
             }
         }
@@ -2044,37 +2923,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Rephrases `text` and pastes the result.
     /// With "Translate to English" on and non-Latin text, the same call also translates.
-    private func rephrase(_ text: String, dictation: Int) {
+    private func rephrase(_ text: String, dictation: Int, typer: LiveTyper?) {
         guard let claude = session.claudePath else {
-            paste(text, note: "Rephrase failed, pasted original", dictation: dictation)
+            place(text, note: "Rephrase failed, pasted original", dictation: dictation, typer: typer)
             return
         }
         let toEnglish = Settings.translateToEnglish && Translator.needsTranslation(text)
         resultLine.title = "Last: rephrasing…"
         overlay.show("Rephrasing…", color: .systemYellow, pulse: true)
         let started = Date()
+        polishing += 1
         DispatchQueue.global().async {
             let polished = Rephraser.rephrase(text, toEnglish: toEnglish, claude: claude)
             DispatchQueue.main.async {
+                self.polishing -= 1
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
                 if let polished {
                     log("rephrased \(text.count) characters to \(polished.count) in \(seconds)s"
                         + (toEnglish ? " (with translation)" : ""))
-                    self.paste(polished, dictation: dictation)
+                    self.place(polished, dictation: dictation, typer: typer)
                 } else {
                     // Never lose the dictation: paste what was said.
                     log("rephrase failed after \(seconds)s; pasting the original")
-                    self.paste(text, note: "Rephrase failed, pasted original", dictation: dictation)
+                    self.place(text, note: "Rephrase failed, pasted original", dictation: dictation, typer: typer)
                 }
             }
         }
     }
 
+    /// Makes the text box hold `final`, the text a dictation ends with. Words
+    /// that `typer` already typed while they were spoken stay; only what
+    /// differs is deleted, and the rest is pasted. With nothing typed live,
+    /// this is a plain paste.
+    private func place(_ final: String, note: String? = nil, dictation: Int, typer: LiveTyper?) {
+        // A newer dictation may have put its text after the typed words, so
+        // nothing is deleted then: the whole text is pasted, as it always was.
+        guard let typer, !typer.typed.isEmpty, recordingsStarted == dictation else {
+            paste(final, note: note, dictation: dictation)
+            return
+        }
+        let typedOut = {
+            self.lastTranscript = final
+            self.copyItem.isEnabled = true
+            self.resultLine.title = "Last: typed \(final.count) characters"
+            if let note {
+                self.overlay.showTranscript(final, status: note, color: .systemOrange)
+            } else {
+                self.overlay.hide()
+            }
+        }
+        switch typer.finish(with: final) {
+        case .add(let rest, let deleted):
+            if typer.typeRest(rest, held: heldKey) {
+                typedOut()
+            } else {
+                paste(rest, full: final, note: note, dictation: dictation, settle: Keys.settleTime(deleted: deleted))
+            }
+        case .unreachable:
+            // The typed words are in another app or text box now, or the user
+            // has typed since. Adding the rest here could split the sentence.
+            lastTranscript = final
+            copyItem.isEnabled = true
+            resultLine.title = "Last: focus changed, \(final.count) characters in the box"
+            overlay.showTranscript(final, status: "Focus changed. Copy the full text here", color: .systemOrange)
+        case .done:
+            typedOut()
+        }
+    }
+
     /// Pastes the text into the focused app, or copies it when that is not possible.
+    /// `full`, when set, is the whole dictation of which `text` is the part not
+    /// typed yet; it is what the menu and the box show, and what is copied.
     /// `note`, when set, replaces the usual brief pill after a paste.
     /// `dictation` is the value of `recordingsStarted` when this text was captured.
-    private func paste(_ text: String, note: String? = nil, dictation: Int) {
-        lastTranscript = text
+    /// `settle` is extra time before the old clipboard comes back, for an app
+    /// that must first work through keys sent just before the paste.
+    private func paste(_ text: String, full: String? = nil, note: String? = nil, dictation: Int,
+                       settle: TimeInterval = 0) {
+        let whole = full ?? text
+        lastTranscript = whole
         copyItem.isEnabled = true
         let pasteboard = NSPasteboard.general
         let saved = Self.snapshot(pasteboard)
@@ -2082,19 +3009,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pasteboard.setString(text, forType: .string)
         pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         guard AXIsProcessTrusted() else {
-            resultLine.title = "Last: copied \(text.count) characters (press Command+V)"
+            if full != nil {
+                pasteboard.clearContents()
+                pasteboard.setString(whole, forType: .string)
+            }
+            resultLine.title = "Last: copied \(whole.count) characters (press Command+V)"
             if recordingsStarted == dictation {
-                overlay.showTranscript(text, status: "Copied. Press ⌘V to paste", color: .systemGreen)
+                overlay.showTranscript(whole, status: "Copied. Press ⌘V to paste", color: .systemGreen)
             }
             return
         }
         if Focus.surelyNoTextBox() {
             // Nowhere to paste: leave the text on the clipboard as a normal copy.
             pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
-            resultLine.title = "Last: no text box, copied \(text.count) characters"
+            pasteboard.setString(whole, forType: .string)
+            resultLine.title = "Last: no text box, copied \(whole.count) characters"
             if recordingsStarted == dictation {
-                overlay.showTranscript(text, status: "No text box. Copied, press ⌘V to paste", color: .systemGreen)
+                overlay.showTranscript(whole, status: "No text box. Copied, press ⌘V to paste", color: .systemGreen)
             }
             return
         }
@@ -2105,7 +3036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // translating or rephrasing failed; "Copy last transcript" keeps the text.
         if recordingsStarted == dictation {
             if let note {
-                overlay.showTranscript(text, status: note, color: .systemOrange)
+                overlay.showTranscript(whole, status: note, color: .systemOrange)
             } else {
                 overlay.hide()
             }
@@ -2117,9 +3048,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             event?.flags = .maskCommand
             event?.post(tap: .cgAnnotatedSessionEventTap)
         }
-        resultLine.title = "Last: pasted \(text.count) characters"
+        resultLine.title = "Last: pasted \(whole.count) characters"
         // Put the previous clipboard back unless something else changed it meanwhile.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8 + settle) {
             guard pasteboard.changeCount == ours else { return }
             pasteboard.clearContents()
             if !saved.isEmpty { pasteboard.writeObjects(saved) }
@@ -2450,6 +3381,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Settings.translateToEnglish.toggle()
         translateItem.state = Settings.translateToEnglish ? .on : .off
     }
+    @objc private func toggleLiveTyping() {
+        Settings.liveTyping.toggle()
+        liveItem.state = Settings.liveTyping ? .on : .off
+    }
     @objc private func copyLast() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lastTranscript, forType: .string)
@@ -2459,6 +3394,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Entry point
 
 try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+if CommandLine.arguments.contains("--logic-check") {
+    exit(runLogicChecks() ? 0 : 1)
+}
 if CommandLine.arguments.contains("--selftest") {
     runSelfTest(approveTrust: CommandLine.arguments.contains("--approve-trust"))
 }
