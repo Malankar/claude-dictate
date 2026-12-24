@@ -1,12 +1,24 @@
-// ClaudeDictate: a menu-bar helper for push-to-talk dictation.
+// VoiceHitch: a menu-bar helper for push-to-talk dictation.
 //
-// It keeps one unmodified `claude` (Claude Code) session alive in a hidden
-// pseudo-terminal with voice dictation in tap mode. Holding the dictation key
-// (Fn by default) sends Space (start recording); releasing it sends Space again
-// (stop). A double-tap starts hands-free mode, stopped by the next tap. Claude
-// Code submits the transcript, a UserPromptSubmit hook saves it to a file and
-// blocks the prompt (so the model is never called), and this helper pastes the
-// text at the cursor of whichever app is in front.
+// It has no speech model of its own. It keeps one unmodified command-line AI
+// tool alive in a hidden pseudo-terminal and uses the voice dictation built
+// into it. The user picks the tool ("Provider" in the menu):
+//
+// - Claude: `claude` (Claude Code), with voice dictation in tap mode. Space
+//   starts and stops the recording. Claude Code submits the transcript, and a
+//   UserPromptSubmit hook saves it to a file and blocks the prompt.
+// - Gemini: `agy` (Antigravity CLI). F5 starts and stops the recording. The
+//   transcript stays in the prompt box, and Ctrl+G hands it to an "editor",
+//   a small script that saves it to the same file and empties the box.
+//
+// Either way no model is asked anything. Holding the dictation key (Fn by
+// default) records; a double-tap starts hands-free mode, stopped by the next
+// tap. This helper then puts the text at the cursor of the app in front.
+//
+// The app was called ClaudeDictate until 0.9.2. Its bundle identifier and data
+// folder keep the old name on purpose: macOS ties the permissions to the
+// identifier, the updater of older versions insists on it, and the tools trust
+// the session folder by its path.
 
 import AppKit
 import AVFoundation
@@ -71,7 +83,78 @@ enum DictationKey: String, CaseIterable {
 }
 
 /// The user's key choices, kept in UserDefaults.
+/// The AI tool whose voice dictation is used.
+enum Provider: String, CaseIterable {
+    case claude, gemini
+
+    var label: String {
+        switch self {
+        case .claude: return "Claude"
+        case .gemini: return "Gemini"
+        }
+    }
+    /// The program to run, and what its maker calls it.
+    var command: String {
+        switch self {
+        case .claude: return "claude"
+        case .gemini: return "agy"
+        }
+    }
+    var toolName: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .gemini: return "Antigravity CLI"
+        }
+    }
+    var account: String {
+        switch self {
+        case .claude: return "Claude subscription"
+        case .gemini: return "Google"
+        }
+    }
+    var signInCommand: String {
+        switch self {
+        case .claude: return "claude auth login"
+        case .gemini: return "agy login"
+        }
+    }
+    var installPage: URL {
+        switch self {
+        case .claude: return URL(string: "https://claude.com/claude-code")!
+        case .gemini: return URL(string: "https://antigravity.google/docs/cli/install")!
+        }
+    }
+    /// The key that starts a recording, and stops it again.
+    var recordKey: String {
+        switch self {
+        case .claude: return " "
+        case .gemini: return "\u{1B}[15~"  // F5
+        }
+    }
+    /// Rows of the hidden terminal. The Antigravity CLI grows its prompt box
+    /// with the text, so a tall terminal keeps a long dictation in view.
+    var rows: Int {
+        switch self {
+        case .claude: return 30
+        case .gemini: return 200
+        }
+    }
+
+    /// Settings that deny the Antigravity CLI every kind of tool. A dictation is
+    /// never sent as a prompt; this is for the translate and rephrase calls, and
+    /// a second line of defence for the hidden session.
+    static let geminiNoTools = """
+        {"permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)",\
+        "execute_url(*)","download_url(*)","mcp(*)"]}}
+        """
+}
+
 enum Settings {
+    static var provider: Provider {
+        get { UserDefaults.standard.string(forKey: "provider").flatMap(Provider.init) ?? .claude }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "provider") }
+    }
+
     /// Hold to talk; double-tap for hands-free.
     static var dictationKey: DictationKey {
         get { UserDefaults.standard.string(forKey: "dictationKey").flatMap(DictationKey.init) ?? .fn }
@@ -128,6 +211,8 @@ let dataDir: URL = {
 let sessionDir = dataDir.appendingPathComponent("session")
 let transcriptURL = dataDir.appendingPathComponent("transcript.txt")
 let settingsURL = dataDir.appendingPathComponent("settings.json")
+/// The "editor" that takes the text out of the Antigravity CLI's prompt box.
+let captureURL = dataDir.appendingPathComponent("capture-prompt.sh")
 let logURL = dataDir.appendingPathComponent("helper.log")
 
 /// Appends one line to the helper log. Transcripts are never logged.
@@ -145,8 +230,8 @@ func log(_ message: String) {
 
 // MARK: - Terminal screen model
 
-/// What the hidden terminal shows, rebuilt from the bytes Claude Code prints.
-/// Claude Code draws with cursor moves and partial redraws, so the bytes alone
+/// What the hidden terminal shows, rebuilt from the bytes the tool prints.
+/// The tools draw with cursor moves and partial redraws, so the bytes alone
 /// are not readable text. This applies the moves to a grid of cells, one
 /// character per cell, which is right for Latin text.
 struct TerminalScreen {
@@ -159,10 +244,15 @@ struct TerminalScreen {
     private var column = 0
     /// The last column was just written: the next character goes to the next row.
     private var wrapPending = false
+    /// The character drawn last, for the sequence that repeats it.
+    private var lastDrawn: Unicode.Scalar = " "
     private var mode = Mode.ground
     private var parameters = ""
     /// The start of a UTF-8 character whose other bytes have not arrived yet.
     private var pending: [UInt8] = []
+    /// The Antigravity CLI hides the cursor while it draws and shows it when the
+    /// screen is complete, so a hidden cursor means a half-drawn screen.
+    private(set) var cursorHidden = false
 
     /// The level meter Claude Code draws after the last word while it records.
     private static let levelMeter: ClosedRange<UInt32> = 0x2581...0x2588
@@ -171,10 +261,6 @@ struct TerminalScreen {
         self.rows = rows
         self.columns = columns
         cells = Array(repeating: Array(repeating: " ", count: columns), count: rows)
-    }
-
-    mutating func reset() {
-        self = TerminalScreen(rows: rows, columns: columns)
     }
 
     /// Applies terminal output. A read can end in the middle of a character or
@@ -206,6 +292,7 @@ struct TerminalScreen {
             case 0x0D: moveTo(row: row, column: 0)
             case 0x0A: lineFeed()
             case 0x08: moveTo(row: row, column: column - 1)
+            case 0x09: tab(1)
             case 0..<0x20, 0x7F: break
             default: put(scalar)
             }
@@ -216,6 +303,9 @@ struct TerminalScreen {
                 parameters = ""
             case "]": mode = .osc
             case "(", ")": mode = .charset
+            case "M":
+                mode = .ground
+                reverseLineFeed()
             default: mode = .ground
             }
         case .csi:
@@ -239,6 +329,7 @@ struct TerminalScreen {
             lineFeed()
         }
         cells[row][column] = scalar
+        lastDrawn = scalar
         if column == columns - 1 { wrapPending = true } else { column += 1 }
     }
 
@@ -249,6 +340,31 @@ struct TerminalScreen {
             cells.append(Array(repeating: " ", count: columns))
         } else {
             row += 1
+        }
+    }
+
+    /// Moves to a tab stop (every 8 columns): forwards, or backwards when negative.
+    private mutating func tab(_ count: Int) {
+        let stop = count > 0 ? column / 8 + count : (column + 7) / 8 + count
+        moveTo(row: row, column: stop * 8)
+    }
+
+    /// Takes `count` rows out at `from` and puts as many blank ones in at `to`.
+    private mutating func shiftRows(from: Int, to: Int, count: Int) {
+        for _ in 0..<min(count, rows) {
+            cells.remove(at: from)
+            cells.insert(Array(repeating: " ", count: columns), at: to)
+        }
+    }
+
+    /// Moves up one row; at the top the screen scrolls down.
+    private mutating func reverseLineFeed() {
+        wrapPending = false
+        if row == 0 {
+            cells.removeLast()
+            cells.insert(Array(repeating: " ", count: columns), at: 0)
+        } else {
+            row -= 1
         }
     }
 
@@ -266,7 +382,10 @@ struct TerminalScreen {
     /// One control sequence. Cursor moves and erasing change the grid; colours,
     /// modes and everything else do not.
     private mutating func control(_ final: Unicode.Scalar) {
-        if let first = parameters.unicodeScalars.first, "?<>=".unicodeScalars.contains(first) { return }
+        if let first = parameters.unicodeScalars.first, "?<>=".unicodeScalars.contains(first) {
+            if parameters == "?25" { cursorHidden = final == "l" }
+            return
+        }
         let numbers = parameters.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
         let first = numbers.first ?? 0
         // No move is longer than the grid; the cap also keeps the sums below in range.
@@ -277,6 +396,22 @@ struct TerminalScreen {
         case "C": moveTo(row: row, column: column + count)
         case "D": moveTo(row: row, column: column - count)
         case "G": moveTo(row: row, column: count - 1)
+        case "d": moveTo(row: count - 1, column: column)
+        case "`": moveTo(row: row, column: count - 1)
+        case "I": tab(count)
+        case "Z": tab(-count)
+        case "b": for _ in 0..<count { put(lastDrawn) }
+        case "@":
+            cells[row].insert(contentsOf: Array(repeating: " ", count: count), at: column)
+            cells[row].removeLast(cells[row].count - columns)
+        case "P":
+            cells[row].removeSubrange(column..<min(column + count, columns))
+            cells[row] += Array(repeating: " ", count: columns - cells[row].count)
+        case "L": shiftRows(from: rows - 1, to: row, count: min(count, rows - row))
+        case "M": shiftRows(from: row, to: rows - 1, count: min(count, rows - row))
+        case "S": shiftRows(from: 0, to: rows - 1, count: count)
+        case "T": shiftRows(from: rows - 1, to: 0, count: count)
+        case "X": clear(row: row, from: column, through: min(column + count, columns) - 1)
         case "H", "f": moveTo(row: count - 1, column: min(max(numbers.count > 1 ? numbers[1] : 1, 1), columns) - 1)
         case "K":
             switch first {
@@ -309,21 +444,27 @@ struct TerminalScreen {
         }
     }
 
-    /// The text in Claude Code's input box, and whether a recording is running.
-    /// The box is between the last two rule rows. Its first line starts with
-    /// the prompt mark and wrapped lines are indented two columns; lines wrap
-    /// at spaces, so they are joined with one space. While Claude Code records,
-    /// a level meter follows the last word, and that is the only time the text
-    /// in the box is the live transcript.
-    func inputBox() -> (text: String, recording: Bool)? {
+    /// The text in the input box, and the rows of the rules around it. The box
+    /// is between the last two rule rows. Its first line starts with the prompt
+    /// mark and wrapped lines are indented two columns; lines wrap at spaces, so
+    /// they are joined with one space.
+    private func box(mark: String) -> (text: String, top: Int, bottom: Int, lines: [String])? {
         let lines = self.lines
         let rules = lines.indices.filter { lines[$0].hasPrefix(String(repeating: "─", count: 20)) }
         guard rules.count >= 2 else { return nil }
-        let box = lines[(rules[rules.count - 2] + 1)..<rules[rules.count - 1]]
-        guard let first = box.first, first.hasPrefix("❯") else { return nil }
+        let (top, bottom) = (rules[rules.count - 2], rules[rules.count - 1])
+        let box = lines[(top + 1)..<bottom]
+        guard let first = box.first, first.hasPrefix(mark) else { return nil }
         var parts = [String(first.dropFirst(2))]
         parts += box.dropFirst().map { $0.hasPrefix("  ") ? String($0.dropFirst(2)) : $0 }
-        var text = parts.filter { !$0.isEmpty }.joined(separator: " ")
+        return (parts.filter { !$0.isEmpty }.joined(separator: " "), top, bottom, lines)
+    }
+
+    /// The text in Claude Code's input box, and whether a recording is running.
+    /// While Claude Code records, a level meter follows the last word, and that
+    /// is the only time the text in the box is the live transcript.
+    func inputBox() -> (text: String, recording: Bool)? {
+        guard var text = box(mark: "❯")?.text else { return nil }
         var recording = false
         if let last = text.unicodeScalars.last, Self.levelMeter.contains(last.value) {
             recording = true
@@ -331,9 +472,27 @@ struct TerminalScreen {
         }
         return (text.trimmingCharacters(in: .whitespaces), recording)
     }
+
+    enum VoiceStatus { case idle, connecting, recording, finishing }
+
+    /// The text in the Antigravity CLI's prompt box, and what the line under
+    /// the box says about the recording. An empty box shows a grey hint, with
+    /// the cursor before it; the hint is not text.
+    func geminiBox() -> (text: String, status: VoiceStatus)? {
+        guard let box = box(mark: ">") else { return nil }
+        let empty = row == box.top + 1 && column <= 2
+        var status = VoiceStatus.idle
+        for line in box.lines[(box.bottom + 1)...] {
+            let words = line.drop { !$0.isLetter }
+            if words.hasPrefix("Connecting...") { status = .connecting }
+            if words.hasPrefix("Recording ") { status = .recording }
+            if words.hasPrefix("Finishing up...") { status = .finishing }
+        }
+        return (empty ? "" : box.text.trimmingCharacters(in: .whitespaces), status)
+    }
 }
 
-// MARK: - Hidden Claude Code session
+// MARK: - Hidden session of the AI tool
 
 enum SessionState: Equatable {
     case stopped
@@ -349,7 +508,7 @@ enum SessionState: Equatable {
     case failed(String)
 }
 
-final class ClaudeSession {
+final class VoiceSession {
     private(set) var state: SessionState = .stopped {
         didSet {
             guard state != oldValue else { return }
@@ -363,14 +522,15 @@ final class ClaudeSession {
     var onTranscript: ((String?) -> Void)?
     /// Called on the main queue with a problem the user should know about.
     var onNotice: ((String) -> Void)?
-    /// Called on the main queue while recording, each time the words Claude Code
+    /// Called on the main queue while recording, each time the words the tool
     /// shows in its input box change. The text is everything heard so far.
     var onLiveText: ((String) -> Void)?
     /// What the input box showed just before `submitTyped` pressed Enter.
     private(set) var promptRead: String?
 
-    /// The `claude` program the session runs, once it has been found.
-    private(set) var claudePath: String?
+    /// The tool this session runs, and the path of its program once found.
+    private(set) var provider: Provider
+    private(set) var toolPath: String?
     private var generation = 0
     private let voiceEnabled: Bool
     private var master: Int32 = -1
@@ -378,9 +538,8 @@ final class ClaudeSession {
     private var readSource: DispatchSourceRead?
     private var screen = Data()
     /// The pseudo-terminal's size, and the same screen rebuilt cell by cell.
-    private static let rows = 30
     private static let columns = 110
-    private var terminal = TerminalScreen(rows: rows, columns: columns)
+    private var terminal: TerminalScreen
     /// The live text last reported for the current recording.
     private var liveText = ""
     private var lastOutput = Date()
@@ -394,17 +553,36 @@ final class ClaudeSession {
     /// When the stop key was sent. A transcript file written before this
     /// belongs to an earlier, cancelled dictation and is ignored.
     private var stopSentAt = Date.distantPast
+    /// The Antigravity CLI connects for about half a second first, and words
+    /// spoken in that time are lost. True once it says it is recording.
+    private var sawRecording = false {
+        didSet { if sawRecording && !oldValue { onListening?() } }
+    }
+    /// Called on the main queue when `isListening` becomes true.
+    var onListening: (() -> Void)?
+    /// Whether words spoken now are heard. Claude Code listens from the start.
+    var isListening: Bool { state == .recording && (provider == .claude || sawRecording) }
     /// A start asked for while a short recording was still being cancelled.
     private var startQueued = false
 
     private static let ansi = try! NSRegularExpression(
         pattern: "\u{1B}\\[[0-9;?<>=]*[ -/]*[@-~]|\u{1B}\\][^\u{07}\u{1B}]*(?:\u{07}|\u{1B}\\\\)|\u{1B}[()][0-9A-B]|\u{1B}[=>78]")
 
-    init(voiceEnabled: Bool) {
+    init(provider: Provider, voiceEnabled: Bool) {
+        self.provider = provider
         self.voiceEnabled = voiceEnabled
+        terminal = TerminalScreen(rows: provider.rows, columns: Self.columns)
     }
 
     // MARK: Lifecycle
+
+    /// Switches to another tool and starts it.
+    func use(_ provider: Provider) {
+        stop()
+        self.provider = provider
+        toolPath = nil
+        start()
+    }
 
     func start() {
         terminateProcess()
@@ -412,7 +590,7 @@ final class ClaudeSession {
         reachedReady = false
         answeredImports = false
         screen.removeAll()
-        terminal.reset()
+        terminal = TerminalScreen(rows: provider.rows, columns: Self.columns)
         do {
             try prepareFiles()
         } catch {
@@ -421,10 +599,11 @@ final class ClaudeSession {
         }
         generation += 1
         let current = generation
+        let provider = self.provider
         state = .starting
         // The setup checks run other programs, so they stay off the main thread.
         DispatchQueue.global().async {
-            let result = Self.preflight()
+            let result = Self.preflight(provider)
             DispatchQueue.main.async {
                 guard current == self.generation, self.state == .starting else { return }
                 switch result {
@@ -432,9 +611,9 @@ final class ClaudeSession {
                     self.state = .notInstalled
                 case .notSignedIn(let reason):
                     self.state = .notSignedIn(reason)
-                case .ok(let claude):
-                    self.claudePath = claude
-                    self.spawn(claude)
+                case .ok(let tool):
+                    self.toolPath = tool
+                    self.spawn(tool)
                     guard self.pid > 0 else { return }
                     self.startedAt = Date()
                     self.lastOutput = Date()
@@ -454,7 +633,8 @@ final class ClaudeSession {
     /// Answers "Yes, I trust this folder" for the helper's own session folder.
     func approveTrust() {
         guard state == .needsTrust else { return }
-        write("\u{1B}[B")
+        // Claude Code has "No" selected at first, the Antigravity CLI "Yes".
+        if provider == .claude { write("\u{1B}[B") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             self.write("\r")
             self.screen.removeAll()
@@ -477,6 +657,16 @@ final class ClaudeSession {
         ]
         let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted])
         try data.write(to: settingsURL)
+        // The Antigravity CLI writes its prompt to a file, runs this "editor" on it
+        // and reads the file back. Emptying the file also empties the prompt box.
+        let capture = """
+            #!/bin/sh
+            /bin/cat "$1" > "$DICTATION_OUT.tmp" && /bin/mv -f "$DICTATION_OUT.tmp" "$DICTATION_OUT"
+            : > "$1"
+
+            """
+        try Data(capture.utf8).write(to: captureURL)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: captureURL.path)
         try? fm.removeItem(at: transcriptURL)
     }
 
@@ -486,9 +676,21 @@ final class ClaudeSession {
         case notSignedIn(String)
     }
 
-    /// Checks that Claude Code is installed and signed in with a Claude subscription.
-    private static func preflight() -> Preflight {
-        guard let claude = findClaude() else { return .notInstalled }
+    /// Checks that the tool is installed and signed in with a subscription.
+    private static func preflight(_ provider: Provider) -> Preflight {
+        guard let tool = find(provider.command) else { return .notInstalled }
+        switch provider {
+        case .claude:
+            return checkClaude(tool)
+        case .gemini:
+            // Only a clear "not signed in" counts; older versions lack this command.
+            let answer = runTool(tool, ["login", "--status"], timeout: 20, withErrors: true) ?? ""
+            return answer.lowercased().contains("not signed in")
+                ? .notSignedIn("The Antigravity CLI is not signed in.") : .ok(tool)
+        }
+    }
+
+    private static func checkClaude(_ claude: String) -> Preflight {
         guard let output = runTool(claude, ["auth", "status", "--json"], timeout: 20),
               let start = output.firstIndex(of: "{"),
               let json = try? JSONSerialization.jsonObject(with: Data(output[start...].utf8)) as? [String: Any],
@@ -503,14 +705,14 @@ final class ClaudeSession {
         return .ok(claude)
     }
 
-    private static func findClaude() -> String? {
+    private static func find(_ command: String) -> String? {
         let dirs = (childEnvironment(extraPath: nil)["PATH"] ?? "").split(separator: ":").map(String.init)
-        if let found = dirs.map({ "\($0)/claude" }).first(where: { fm.isExecutableFile(atPath: $0) }) {
+        if let found = dirs.map({ "\($0)/\(command)" }).first(where: { fm.isExecutableFile(atPath: $0) }) {
             return found
         }
         // The login shell also knows about installs under nvm, asdf and similar tools.
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let answer = runTool(shell, ["-lic", "command -v claude"], timeout: 8) ?? ""
+        let answer = runTool(shell, ["-lic", "command -v \(command)"], timeout: 8) ?? ""
         return answer.split(separator: "\n").map(String.init).last { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }
     }
 
@@ -528,14 +730,16 @@ final class ClaudeSession {
     }
 
     /// Runs a command and returns what it printed, or nil if it could not start.
-    private static func runTool(_ path: String, _ arguments: [String], timeout: TimeInterval) -> String? {
+    /// `withErrors` includes what it printed as errors.
+    private static func runTool(_ path: String, _ arguments: [String], timeout: TimeInterval,
+                                withErrors: Bool = false) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.environment = childEnvironment(extraPath: URL(fileURLWithPath: path).deletingLastPathComponent().path)
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
+        process.standardError = withErrors ? pipe : FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
         let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
@@ -546,16 +750,27 @@ final class ClaudeSession {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private func spawn(_ claude: String) {
-        // Only the helper's own settings are loaded: no user hooks, plugins or MCP servers.
-        // `--tools ""` gives the session no tools, so even if a prompt ever got past the
-        // hook, Claude could only reply with text and could not touch files or run commands.
-        let args = [claude, "--settings", settingsURL.path, "--setting-sources", "project",
-                    "--strict-mcp-config", "--tools", ""]
-
-        var env = Self.childEnvironment(extraPath: URL(fileURLWithPath: claude).deletingLastPathComponent().path)
+    private func spawn(_ tool: String) {
+        var env = Self.childEnvironment(extraPath: URL(fileURLWithPath: tool).deletingLastPathComponent().path)
         env["TERM"] = "xterm-256color"
         env["DICTATION_OUT"] = transcriptURL.path
+
+        let args: [String]
+        switch provider {
+        case .claude:
+            // Only the helper's own settings are loaded: no user hooks, plugins or MCP servers.
+            // `--tools ""` gives the session no tools, so even if a prompt ever got past the
+            // hook, Claude could only reply with text and could not touch files or run commands.
+            args = [tool, "--settings", settingsURL.path, "--setting-sources", "project",
+                    "--strict-mcp-config", "--tools", ""]
+        case .gemini:
+            // Nothing is ever submitted in this session; the denied tools are a second safeguard.
+            args = [tool, "--settings", Provider.geminiNoTools]
+            // The value is split like a shell command, and the path has a space in it.
+            let editor = "'" + captureURL.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            env["EDITOR"] = editor
+            env["VISUAL"] = editor
+        }
 
         // Everything the child needs is allocated before forking.
         let argv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: args.count + 1)
@@ -565,11 +780,11 @@ final class ClaudeSession {
         let envp = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: envPairs.count + 1)
         for (index, pair) in envPairs.enumerated() { envp[index] = strdup(pair) }
         envp[envPairs.count] = nil
-        let exe = strdup(claude)
+        let exe = strdup(tool)
         let cwd = strdup(sessionDir.path)
 
         var fd: Int32 = -1
-        var size = winsize(ws_row: UInt16(Self.rows), ws_col: UInt16(Self.columns), ws_xpixel: 0, ws_ypixel: 0)
+        var size = winsize(ws_row: UInt16(provider.rows), ws_col: UInt16(Self.columns), ws_xpixel: 0, ws_ypixel: 0)
         let child = forkpty(&fd, nil, nil, &size)
         if child == 0 {
             _ = chdir(cwd)
@@ -589,7 +804,7 @@ final class ClaudeSession {
         source.setCancelHandler { close(fd) }
         source.resume()
         readSource = source
-        log("started claude pid \(child)")
+        log("started \(provider.command) pid \(child)")
     }
 
     private func terminateProcess() {
@@ -617,7 +832,7 @@ final class ClaudeSession {
         _ = Darwin.write(master, bytes, bytes.count)
     }
 
-    /// Empties Claude Code's input box. Ctrl+U deletes one wrapped line of the
+    /// Empties the input box. In Claude Code, Ctrl+U deletes one wrapped line of the
     /// box per press, and a long transcript wraps over many lines, so it is
     /// pressed enough times for a very long dictation (about 60 lines, or
     /// 5,000 characters). Extra presses on an empty box do nothing. The presses
@@ -656,17 +871,27 @@ final class ClaudeSession {
         }
     }
 
-    /// Passes on the words in the input box while a recording runs. The box
-    /// counts only while Claude Code draws its level meter there: at any other
-    /// time it holds a placeholder or a prompt, not the live transcript.
+    /// Passes on the words in the input box while a recording runs. At any other
+    /// time the box holds a hint or a prompt, not the live transcript.
     private func reportLiveText() {
-        guard state == .recording, let box = terminal.inputBox(), box.recording, box.text != liveText else { return }
-        liveText = box.text
-        onLiveText?(box.text)
+        guard state == .recording else { return }
+        let text: String
+        switch provider {
+        case .claude:
+            guard let box = terminal.inputBox(), box.recording else { return }
+            text = box.text
+        case .gemini:
+            guard !terminal.cursorHidden, let box = terminal.geminiBox(), box.status == .recording else { return }
+            sawRecording = true
+            text = box.text
+        }
+        guard text != liveText else { return }
+        liveText = text
+        onLiveText?(text)
     }
 
     private func processExited() {
-        log("claude session ended")
+        log("\(provider.command) session ended")
         let shouldRestart = reachedReady && !stopping
         terminateProcess()
         state = .stopped
@@ -701,15 +926,27 @@ final class ClaudeSession {
             } else if text.contains("itrustthisfolder") {
                 timer.invalidate()
                 self.state = .needsTrust
-            } else if elapsed > 2.5 && quiet > 2 && text.contains("❯") {
+            } else if elapsed > 2.5 && quiet > 2 && self.promptIsShown(text) {
                 timer.invalidate()
                 self.reachedReady = true
                 self.state = .ready
+            } else if self.provider == .gemini && elapsed > 8 && quiet > 2 && text.contains("selectloginmethod") {
+                timer.invalidate()
+                self.terminateProcess()
+                self.state = .notSignedIn("The Antigravity CLI is not signed in.")
             } else if elapsed > 60 {
                 timer.invalidate()
                 log("startup timed out; screen tail: \(String(text.suffix(300)))")
-                self.state = .failed("Claude Code did not become ready")
+                self.state = .failed("\(self.provider.toolName) did not become ready")
             }
+        }
+    }
+
+    /// Whether the tool shows its input box and waits for a prompt.
+    private func promptIsShown(_ screenText: String) -> Bool {
+        switch provider {
+        case .claude: return screenText.contains("❯")
+        case .gemini: return terminal.geminiBox() != nil
         }
     }
 
@@ -719,7 +956,7 @@ final class ClaudeSession {
     /// recording has finished cancelling.
     var canBegin: Bool { state == .ready || state == .cancelling }
 
-    /// Hotkey pressed: clear the prompt and tap Space to start recording.
+    /// Hotkey pressed: clear the prompt and press the record key.
     func beginRecording() {
         if state == .cancelling {
             startQueued = true
@@ -735,14 +972,25 @@ final class ClaudeSession {
     private func startRecording() {
         try? fm.removeItem(at: transcriptURL)
         liveText = ""
+        sawRecording = false
         state = .recording
-        // Space goes out once the input box is empty, so that is when the
+        // Every moment counts here, so an empty box is not cleared first.
+        if provider == .gemini, terminal.geminiBox()?.text == "" {
+            recordingStartedAt = Date()
+            write(provider.recordKey)
+            watchGeminiRecording()
+            return
+        }
+        // The key goes out once the input box is empty, so that is when the
         // recording really starts.
         recordingStartedAt = Date().addingTimeInterval(0.12)
         clearInput {
-            self.write(" ")
+            self.write(self.provider.recordKey)
         }
-        watchForSelfStop()
+        switch provider {
+        case .claude: watchForSelfStop()
+        case .gemini: watchGeminiRecording()
+        }
     }
 
     /// Claude Code stops a recording by itself after a minute of silence or
@@ -765,7 +1013,35 @@ final class ClaudeSession {
         }
     }
 
-    /// Hotkey released: tap Space again to stop, then wait for the transcript.
+    /// Notices when the Antigravity CLI is no longer recording although nobody
+    /// stopped it: it never started (no permission, no connection), or it ended
+    /// by itself. What it heard until then is in the box and is used.
+    private func watchGeminiRecording() {
+        var idle = 0
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self, self.state == .recording else {
+                timer.invalidate()
+                return
+            }
+            guard !self.terminal.cursorHidden, let box = self.terminal.geminiBox() else { return }
+            idle = box.status == .idle ? idle + 1 : 0
+            guard idle >= 2 else { return }
+            timer.invalidate()
+            if self.sawRecording {
+                log("the Antigravity CLI stopped the recording by itself")
+                self.stopSentAt = self.recordingStartedAt
+                self.state = .transcribing
+                self.awaitTranscript(enterFallback: nil, timeout: 5)
+            } else {
+                log("the Antigravity CLI did not start recording")
+                self.state = .ready
+                self.onNotice?("Gemini could not record. Run agy in Terminal and press F5 to see why")
+            }
+        }
+    }
+
+    /// Hotkey released: press the record key again to stop, then wait for the transcript.
     /// A recording shorter than `minRecording` is an accidental tap: it is
     /// cancelled, so the app is ready again in about a second.
     /// Returns false when the recording was cancelled as too short.
@@ -778,15 +1054,16 @@ final class ClaudeSession {
         }
         guard state == .recording else { return true }
         let length = Date().timeIntervalSince(recordingStartedAt)
-        if length < minRecording {
+        if length < minRecording || (provider == .gemini && !sawRecording) {
             cancelRecording()
             return false
         }
         state = .transcribing
         // Long dictations take longer to transcribe, so the waits grow with the length.
         let timeout = min(60, 8 + length / 10)
-        let enterFallback = min(15, 3 + length / 20)
-        sendStop {
+        // Only Claude Code submits by itself, and only three words or more.
+        let enterFallback = provider == .claude ? min(15, 3 + length / 20) : nil
+        sendStop(key: provider.recordKey) {
             self.awaitTranscript(enterFallback: enterFallback, timeout: timeout)
         }
         return true
@@ -798,7 +1075,8 @@ final class ClaudeSession {
         guard state == .recording else { return }
         log("recording too short; cancelling")
         state = .cancelling
-        sendStop {
+        // Esc makes the Antigravity CLI throw the recording away.
+        sendStop(key: provider == .gemini ? "\u{1B}" : provider.recordKey) {
             // Claude Code drops a near-silent recording at once, but ignores a new
             // start that comes sooner than about a second after the stop.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -818,12 +1096,12 @@ final class ClaudeSession {
         }
     }
 
-    /// Taps Space to stop recording. Two taps closer than half a second might
+    /// Presses `key` to stop recording. Two taps closer than half a second might
     /// not register as start and stop, so the stop waits for that if needed.
-    private func sendStop(then next: @escaping () -> Void) {
+    private func sendStop(key: String, then next: @escaping () -> Void) {
         let wait = max(0.15, 0.6 - Date().timeIntervalSince(recordingStartedAt))
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
-            self.write(" ")
+            self.write(key)
             self.stopSentAt = Date()
             next()
         }
@@ -835,7 +1113,7 @@ final class ClaudeSession {
         try? fm.removeItem(at: transcriptURL)
         clearInput()
         state = .transcribing
-        // Typed in small pieces, so Claude Code does not take it for a paste.
+        // Typed in small pieces, so the tool does not take it for a paste.
         let pieces = stride(from: 0, to: text.count, by: 8).map {
             String(text.dropFirst($0).prefix(8))
         }
@@ -843,8 +1121,13 @@ final class ClaudeSession {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 + Double(index) * 0.01) { self.write(piece) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.1 + Double(pieces.count) * 0.01) {
-            self.promptRead = self.terminal.inputBox()?.text
-            self.write("\r")
+            switch self.provider {
+            case .claude:
+                self.promptRead = self.terminal.inputBox()?.text
+                self.write("\r")
+            case .gemini:
+                self.promptRead = self.terminal.geminiBox()?.text  // awaitTranscript takes it out.
+            }
             self.stopSentAt = Date()
             self.awaitTranscript(enterFallback: nil, timeout: 10)
         }
@@ -853,6 +1136,7 @@ final class ClaudeSession {
     private func awaitTranscript(enterFallback: TimeInterval?, timeout: TimeInterval) {
         let started = Date()
         var sentEnter = false
+        var askedForText = false
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
             guard let self, self.state == .transcribing else {
@@ -860,6 +1144,13 @@ final class ClaudeSession {
                 return
             }
             let elapsed = Date().timeIntervalSince(started)
+            // The last words arrive while the Antigravity CLI says "Finishing up...".
+            // After that the text in its box is final, and Ctrl+G saves it.
+            if self.provider == .gemini, !askedForText, elapsed > 0.15,
+               !self.terminal.cursorHidden, self.terminal.geminiBox()?.status == .idle {
+                askedForText = true
+                self.write("\u{07}")
+            }
             if let written = (try? fm.attributesOfItem(atPath: transcriptURL.path))?[.modificationDate] as? Date,
                written < self.stopSentAt.addingTimeInterval(-0.05) {
                 // Written before this dictation stopped: left over from a cancelled one.
@@ -868,8 +1159,7 @@ final class ClaudeSession {
             } else if let data = try? Data(contentsOf: transcriptURL) {
                 timer.invalidate()
                 try? fm.removeItem(at: transcriptURL)
-                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                let text = ((json?["prompt"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = self.prompt(in: data).trimmingCharacters(in: .whitespacesAndNewlines)
                 log("captured \(text.count) characters after \(String(format: "%.1f", elapsed))s")
                 self.onTranscript?(text.isEmpty ? nil : text)
                 self.finishDictation()
@@ -881,13 +1171,27 @@ final class ClaudeSession {
                 timer.invalidate()
                 let text = self.screenText()
                 log("no transcript captured")
-                if text.contains("disabledbyyourorganization") {
+                if self.provider == .gemini, let shown = self.terminal.geminiBox()?.text, !shown.isEmpty {
+                    self.onTranscript?(shown)
+                } else if text.contains("disabledbyyourorganization") {
                     self.onNotice?("Voice is disabled by your organization's policy")
                 } else {
                     self.onTranscript?(nil)
                 }
                 self.finishDictation()
             }
+        }
+    }
+
+    /// The dictated text in the transcript file: Claude Code's hook saves its
+    /// JSON input, the Antigravity CLI's "editor" the plain text.
+    private func prompt(in data: Data) -> String {
+        switch provider {
+        case .claude:
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            return json?["prompt"] as? String ?? ""
+        case .gemini:
+            return String(decoding: data, as: UTF8.self)
         }
     }
 
@@ -906,7 +1210,7 @@ final class ClaudeSession {
 
 // MARK: - Microphone choice
 
-/// Claude Code has no setting for the microphone: it records from the Mac's
+/// The tools record from the Mac's
 /// default input device. So choosing a microphone here changes that default,
 /// exactly like System Settings → Sound → Input does.
 enum AudioInputs {
@@ -982,9 +1286,15 @@ enum AudioInputs {
 
 /// Asks GitHub for the newest release.
 enum Updates {
+    /// The disk image this version looks for. Every release also carries a
+    /// ClaudeDictate.dmg, the only name that versions up to 0.9.2 look for.
+    static let imageName = "VoiceHitch.dmg"
+    static let appName = "VoiceHitch.app"
     static let latestAPI = URL(string: "https://api.github.com/repos/Malankar/claude-dictate/releases/latest")!
     /// Downloads are only taken from this project's own release files.
-    static let releaseDownloads = "https://github.com/Malankar/claude-dictate/releases/download/"
+    /// The second address is there for the day the repository gets the new name.
+    static let releaseDownloads = ["https://github.com/Malankar/claude-dictate/releases/download/",
+                                   "https://github.com/Malankar/voicehitch/releases/download/"]
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
@@ -992,7 +1302,7 @@ enum Updates {
     struct Release {
         let version: String
         let page: URL
-        /// The release's ClaudeDictate.dmg, when it has one.
+        /// The release's disk image, when it has one.
         let dmg: URL?
     }
 
@@ -1009,13 +1319,15 @@ enum Updates {
                       let tag = json["tag_name"] as? String,
                       let page = (json["html_url"] as? String).flatMap(URL.init(string:)) {
                 let assets = json["assets"] as? [[String: Any]] ?? []
-                let link = assets.first { $0["name"] as? String == "ClaudeDictate.dmg" }?["browser_download_url"] as? String
-                let dmg = link.flatMap { $0.hasPrefix(releaseDownloads) ? URL(string: $0) : nil }
+                let link = assets.first { $0["name"] as? String == imageName }?["browser_download_url"] as? String
+                let dmg = link.flatMap { link in
+                    releaseDownloads.contains { link.hasPrefix($0) } ? URL(string: link) : nil
+                }
                 result = .success(Release(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag,
                                           page: page, dmg: dmg))
             } else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                result = .failure(NSError(domain: "ClaudeDictate", code: code, userInfo: [
+                result = .failure(NSError(domain: "VoiceHitch", code: code, userInfo: [
                     NSLocalizedDescriptionKey: "GitHub answered with status \(code)."]))
             }
             DispatchQueue.main.async { done(result) }
@@ -1039,7 +1351,7 @@ enum Updates {
 /// the app ready, so "Restart to Update" only has to swap the app and reopen it.
 final class Updater {
     let folder = dataDir.appendingPathComponent("updates")
-    var stagedApp: URL { folder.appendingPathComponent("ClaudeDictate.app") }
+    var stagedApp: URL { folder.appendingPathComponent(Updates.appName) }
     private(set) var staged: Updates.Release?
     private(set) var busy = false
 
@@ -1076,7 +1388,7 @@ final class Updater {
     func prepare(_ release: Updates.Release, done: @escaping (String?) -> Void) {
         guard !busy else { return }
         if staged?.version == release.version { done(nil); return }
-        guard let dmg = release.dmg else { done("The release has no ClaudeDictate.dmg"); return }
+        guard let dmg = release.dmg else { done("The release has no \(Updates.imageName)"); return }
         busy = true
         log("downloading update \(release.version)")
         URLSession.shared.downloadTask(with: dmg) { [self] file, response, error in
@@ -1115,7 +1427,7 @@ final class Updater {
                                            "-mountpoint", mount.path]) else {
             return "Could not open the disk image"
         }
-        let copied = Self.run("/usr/bin/ditto", [mount.appendingPathComponent("ClaudeDictate.app").path, stagedApp.path])
+        let copied = Self.run("/usr/bin/ditto", [mount.appendingPathComponent(Updates.appName).path, stagedApp.path])
         _ = Self.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
         guard copied else { return "Could not copy the app out of the disk image" }
         let bundle = Bundle(url: stagedApp)
@@ -1188,7 +1500,7 @@ final class Updater {
     }
 }
 
-// MARK: - Logic checks (no Claude Code, no microphone)
+// MARK: - Logic checks (no AI tool, no microphone)
 
 /// Checks the parts that need no session: the screen model and the typing
 /// plan. Prints one line per failed check. Run with `--logic-check`.
@@ -1248,6 +1560,58 @@ func runLogicChecks() -> Bool {
     check("a full row wraps only when the next character comes",
           screen(String(repeating: "x", count: 110) + "\r\ny").lines.prefix(3) == [String(repeating: "x", count: 110), "y", ""])
     check("no rule rows means no box", screen("just text").inputBox() == nil)
+
+    // The Antigravity CLI's prompt box. The bytes that draw the words are the
+    // ones it sent for a spoken "Can you check the build" on 2026-12-24.
+    let hint = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
+    func gemini(_ status: String, box: String = hint) -> String {
+        "\(rule)\r\n\(box)\r\n\(rule)\r\n\(status)\r\n? for shortcuts\r"
+    }
+    let toBox = "\u{1B}[3A\r\u{1B}[2C"
+    let connecting = gemini("  Connecting... esc to cancel") + toBox
+    check("the hint in an empty box is not text", screen(connecting).geminiBox()?.text == "")
+    check("connecting is not recording yet", screen(connecting).geminiBox()?.status == .connecting)
+    let spoken = gemini("\u{1B}[33m○\u{1B}[m Recording \u{1B}[94m00:02\u{1B}[m  enter or f5 to insert") + toBox
+        + "\u{1B}[?25lCan you\u{1B}[K\u{1B}[?25h"
+    check("spoken words are read from the box", screen(spoken).geminiBox()?.text == "Can you")
+    check("the line under the box says it records", screen(spoken).geminiBox()?.status == .recording)
+    let finishing = spoken + "\u{1B}[?25l\r\n\n  Finishing up... \u{1B}[2menter or f5\u{1B}[m\u{1B}[2A\r\u{1B}[9C\u{1B}[?25h"
+        + "\u{1B}[?25l check the\u{1B}[?25h"
+    check("words still arrive while finishing", screen(finishing).geminiBox()?.text == "Can you check the")
+    check("finishing is not idle", screen(finishing).geminiBox()?.status == .finishing)
+    let finished = finishing + "\u{1B}[?25l bill?\u{1B}[?25h"
+        + "\u{1B}[?25l\r\n\n\n\u{1B}[J\u{1B}M\u{1B}[90m? for shortcuts\u{1B}[m\u{1B}[68X\u{1B}[2A\r\u{1B}[25C\u{1B}[?25h"
+    check("the final text stays in the box", screen(finished).geminiBox()?.text == "Can you check the bill?")
+    check("the status line is gone at the end", screen(finished).geminiBox()?.status == .idle)
+    check("a hidden cursor means a half-drawn screen", screen(finishing + "\u{1B}[?25l").cursorHidden)
+    check("a shown cursor means a complete screen", !screen(finishing).cursorHidden)
+    check("wrapped lines in the box are joined",
+          screen(gemini("", box: "> one\r\n  two") + toBox + "\u{1B}[3C").geminiBox()?.text == "one two")
+    check("spoken text about recording is not a status",
+          screen(gemini("", box: "> Recording this") + toBox + "\u{1B}[14C").geminiBox()?.status == .idle)
+    check("a Claude Code box is not a Gemini box", placeholder.geminiBox() == nil)
+    check("erase characters", screen("abcdef\r\u{1B}[2C\u{1B}[3X").lines.first == "ab   f")
+    check("reverse line feed moves up", screen("a\r\nb\u{1B}Mc").lines.prefix(2) == ["ac", "b"])
+
+    check("a back-tab before the last word leaves no gap",
+          screen(gemini("  Finishing up... enter or f5 to insert what you have · esc to discard",
+                        box: "> Alpha Bravo Charlie Delta Echo Foxtrot") + "\u{1B}[3A\r\u{1B}[69C\u{1B}[4Z Golf")
+              .geminiBox()?.text == "Alpha Bravo Charlie Delta Echo Foxtrot Golf")
+    check("tabs move to the next stop", screen("a\tb\u{1B}[Ic").lines.first == "a       b       c")
+    check("a back-tab on a stop goes to the one before", screen("\u{1B}[17G\u{1B}[Zx").lines.first == "        x")
+    check("a character is repeated", screen("ab\u{1B}[3b").lines.first == "abbbb")
+    check("characters are inserted and deleted", screen("abcd\r\u{1B}[2@\u{1B}[3P").lines.first == "bcd")
+    check("rows are inserted and deleted",
+          screen("a\r\nb\r\nc\u{1B}[2;1H\u{1B}[L\u{1B}[1;1H\u{1B}[M").lines.prefix(3) == ["", "b", "c"])
+
+    // The result line of a one-off Antigravity CLI call.
+    let events = """
+        {"event":"step_update","step_update":{"state":"DONE"}}
+        {"event":"result","result":{"status":"SUCCESS","structured_output":{"text":" Check the build. "}}}
+        """
+    check("the answer is read from the result event", PolishCall.geminiAnswer(in: Data(events.utf8), field: "text") == "Check the build.")
+    check("a failed call gives no answer",
+          PolishCall.geminiAnswer(in: Data("{\"event\":\"result\",\"result\":{\"status\":\"ERROR\"}}".utf8), field: "text") == nil)
 
     // The typing plan: how many characters to delete from the end of what was
     // typed, and what to type after that.
@@ -1636,8 +2000,8 @@ func runFixCheck() -> Never {
 
 // MARK: - Self-test (no microphone, no menu-bar item)
 
-func runSelfTest(approveTrust: Bool) -> Never {
-    // The long phrase wraps over many lines of Claude Code's input box. The
+func runSelfTest(provider: Provider, approveTrust: Bool) -> Never {
+    // The long phrase wraps over many lines of the tool's input box. The
     // phrase after it checks that none of the long one is left behind.
     let long = (1...14).map { "Sentence number \($0) of a long dictation that wraps over several lines." }
         .joined(separator: " ")
@@ -1645,7 +2009,7 @@ func runSelfTest(approveTrust: Bool) -> Never {
     var captured: [String?] = []
     // What the screen model read from the input box for each phrase.
     var read: [String?] = []
-    let session = ClaudeSession(voiceEnabled: false)
+    let session = VoiceSession(provider: provider, voiceEnabled: false)
     session.onTranscript = { text in
         print("captured: \(text ?? "<nothing>")")
         captured.append(text)
@@ -1675,7 +2039,7 @@ func runSelfTest(approveTrust: Bool) -> Never {
             print("RESULT: FAIL (\(reason))")
             exit(1)
         case .notInstalled:
-            print("RESULT: FAIL (Claude Code is not installed)")
+            print("RESULT: FAIL (\(provider.toolName) is not installed)")
             exit(1)
         case .notSignedIn(let reason):
             print("RESULT: FAIL (\(reason))")
@@ -2547,7 +2911,7 @@ func renderCheck(into folder: String) -> Never {
 // MARK: - Translation to English
 
 /// Turns a transcript in another language into English with a one-off
-/// `claude -p` call. English text never goes through it.
+/// model call. English text never goes through it.
 enum Translator {
     static let settingsURL = dataDir.appendingPathComponent("translate-settings.json")
 
@@ -2606,9 +2970,9 @@ enum Translator {
     }
 
     /// Returns the English text, or nil if the call failed or took too long.
-    static func translate(_ text: String, claude: String) -> String? {
-        HaikuCall.run(claude: claude, system: instructions, schema: schema, field: "english",
-                      message: "Translate this transcript into English.\n<transcript>\n\(text)\n</transcript>")
+    static func translate(_ text: String, provider: Provider, tool: String) -> String? {
+        PolishCall.run(provider: provider, tool: tool, system: instructions, schema: schema, field: "english",
+                       message: "Translate this transcript into English.\n<transcript>\n\(text)\n</transcript>")
     }
 }
 
@@ -2660,57 +3024,93 @@ enum Rephraser {
 
     /// Returns the rephrased text, or nil if the call failed or took too long.
     /// With `toEnglish`, the same call also translates it into English.
-    static func rephrase(_ text: String, toEnglish: Bool, claude: String) -> String? {
-        HaikuCall.run(claude: claude, system: instructions(toEnglish: toEnglish), schema: schema, field: "text",
-                      message: "Rephrase this transcript.\n<transcript>\n\(text)\n</transcript>")
+    static func rephrase(_ text: String, toEnglish: Bool, provider: Provider, tool: String) -> String? {
+        PolishCall.run(provider: provider, tool: tool, system: instructions(toEnglish: toEnglish),
+                       schema: schema, field: "text",
+                       message: "Rephrase this transcript.\n<transcript>\n\(text)\n</transcript>")
     }
 }
 
-/// One-off `claude -p` call to Haiku with a one-field JSON schema, shared by
-/// translation and rephrasing.
-enum HaikuCall {
-    static let timeout: TimeInterval = 20
+/// One-off model call with a one-field JSON schema, shared by translation and
+/// rephrasing: Claude Haiku through `claude -p`, or Gemini through `agy`.
+enum PolishCall {
+    /// `agy` needs about 7 seconds just to start, so it gets more time.
+    private static func timeout(_ provider: Provider) -> TimeInterval { provider == .claude ? 20 : 30 }
 
     /// Returns the schema field `field`, trimmed, or nil if the call failed or took too long.
-    /// Runs `claude` directly, never through a shell; the message goes in on stdin.
-    static func run(claude: String, system: String, schema: String, field: String, message: String) -> String? {
-        // Its own empty settings: the dictation settings.json has a hook that blocks every prompt.
-        let settingsURL = Translator.settingsURL
-        if !fm.fileExists(atPath: settingsURL.path) {
-            try? Data("{}".utf8).write(to: settingsURL)
-        }
+    /// Runs the tool directly, never through a shell; the message goes in on stdin.
+    static func run(provider: Provider, tool: String, system: String, schema: String, field: String,
+                    message: String) -> String? {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: claude)
-        process.arguments = ["-p", "--model", "haiku", "--settings", settingsURL.path,
-                             "--setting-sources", "project", "--strict-mcp-config", "--tools", "",
-                             "--system-prompt", system,
-                             "--output-format", "json", "--json-schema", schema]
+        process.executableURL = URL(fileURLWithPath: tool)
+        let stdin: Data
+        switch provider {
+        case .claude:
+            // Its own empty settings: the dictation settings.json has a hook that blocks every prompt.
+            let settingsURL = Translator.settingsURL
+            if !fm.fileExists(atPath: settingsURL.path) {
+                try? Data("{}".utf8).write(to: settingsURL)
+            }
+            process.arguments = ["-p", "--model", "haiku", "--settings", settingsURL.path,
+                                 "--setting-sources", "project", "--strict-mcp-config", "--tools", "",
+                                 "--system-prompt", system,
+                                 "--output-format", "json", "--json-schema", schema]
+            stdin = Data(message.utf8)
+        case .gemini:
+            // There is no flag for a system prompt, so the instructions come first in the message.
+            process.arguments = ["--input-format", "stream-json", "--output-format", "stream-json",
+                                 "--effort", "low", "--disable-slash-commands",
+                                 "--settings", Provider.geminiNoTools, "--json-schema", schema]
+            let line: [String: Any] = ["event": "user", "message": ["content": system + "\n\n" + message]]
+            guard let data = try? JSONSerialization.data(withJSONObject: line) else { return nil }
+            stdin = data + Data("\n".utf8)
+        }
         process.currentDirectoryURL = sessionDir
-        process.environment = ClaudeSession.childEnvironment(
-            extraPath: URL(fileURLWithPath: claude).deletingLastPathComponent().path)
+        process.environment = VoiceSession.childEnvironment(
+            extraPath: URL(fileURLWithPath: tool).deletingLastPathComponent().path)
         let input = Pipe()
         let output = Pipe()
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
-        input.fileHandleForWriting.write(Data(message.utf8))
+        input.fileHandleForWriting.write(stdin)
         try? input.fileHandleForWriting.close()
         let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout(provider), execute: deadline)
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         deadline.cancel()
         guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
-        // The reply is a JSON result whose `structured_output` holds {field: "…"}.
+        switch provider {
+        case .claude: return claudeAnswer(in: data, field: field)
+        case .gemini: return geminiAnswer(in: data, field: field)
+        }
+    }
+
+    /// Claude's reply is one JSON result whose `structured_output` holds {field: "…"}.
+    private static func claudeAnswer(in data: Data, field: String) -> String? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (json["is_error"] as? Bool) != true,
-              let structured = json["structured_output"] as? [String: Any],
-              let answer = (structured[field] as? String)?
-                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              !answer.isEmpty
-        else { return nil }
-        return answer
+              (json["is_error"] as? Bool) != true else { return nil }
+        return answer(in: json, field: field)
+    }
+
+    /// The Antigravity CLI prints one JSON event per line; the `result` event has the answer.
+    static func geminiAnswer(in data: Data, field: String) -> String? {
+        for line in data.split(separator: UInt8(ascii: "\n")) {
+            guard let json = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  json["event"] as? String == "result",
+                  let result = json["result"] as? [String: Any],
+                  result["status"] as? String == "SUCCESS" else { continue }
+            return answer(in: result, field: field)
+        }
+        return nil
+    }
+
+    private static func answer(in result: [String: Any], field: String) -> String? {
+        let structured = result["structured_output"] as? [String: Any]
+        let answer = (structured?[field] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return answer?.isEmpty == false ? answer : nil
     }
 }
 
@@ -2719,7 +3119,7 @@ enum HaikuCall {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = Overlay()
     private var accessItem: NSMenuItem!
-    private let session = ClaudeSession(voiceEnabled: true)
+    private let session = VoiceSession(provider: Settings.provider, voiceEnabled: true)
     private var statusItem: NSStatusItem!
     private let statusLine = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let resultLine = NSMenuItem(title: "No dictation yet", action: nil, keyEquivalent: "")
@@ -2765,6 +3165,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let handsFreeMenu = NSMenu()
     private var monitors: [Any] = []
     private var trustTimer: Timer?
+    private let providerItem = NSMenuItem(title: "Provider", action: nil, keyEquivalent: "")
+    private let providerMenu = NSMenu()
     private let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
     private let micMenu = NSMenu()
     /// The default input when the hidden session last started.
@@ -2796,6 +3198,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         handsFreeMenu.autoenablesItems = false
         handsFreeItem.submenu = handsFreeMenu
         refreshKeyMenus()
+        providerMenu.autoenablesItems = false
+        providerItem.submenu = providerMenu
+        refreshProviderMenu()
         statusLine.isEnabled = false
         resultLine.isEnabled = false
         setupItem = NSMenuItem(title: "Finish setup…", action: #selector(showSetupHelp), keyEquivalent: "")
@@ -2821,11 +3226,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         retryItem.isHidden = true
         updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         updateItem.target = self
-        let versionLine = NSMenuItem(title: "ClaudeDictate \(Updates.currentVersion)", action: nil, keyEquivalent: "")
+        let versionLine = NSMenuItem(title: "VoiceHitch \(Updates.currentVersion)", action: nil, keyEquivalent: "")
         versionLine.isEnabled = false
         let feedbackItem = NSMenuItem(title: "Send Feedback…", action: #selector(sendFeedback), keyEquivalent: "")
         feedbackItem.target = self
-        let quit = NSMenuItem(title: "Quit ClaudeDictate", action: #selector(quit), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit VoiceHitch", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         var items: [NSMenuItem] = [statusLine, resultLine, setupItem, retryItem, accessItem]
         // With these Globe key settings, macOS also reacts when Fn is released.
@@ -2836,13 +3241,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), keyItem, handsFreeItem, micItem, translateItem, liveItem, copyItem, loginItem,
+        items += [.separator(), providerItem, keyItem, handsFreeItem, micItem, translateItem, liveItem, copyItem, loginItem,
                   .separator(), versionLine, updateItem, feedbackItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
 
         session.onState = { [weak self] state in self?.render(state) }
         session.onTranscript = { [weak self] text in self?.deliver(text) }
+        session.onListening = { [weak self] in self?.render(.recording) }
         session.onLiveText = { [weak self] text in
             guard let self else { return }
             self.typer?.update(text, held: self.heldKey)
@@ -2976,7 +3382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // The rephrased text will replace these words, so stop adding to them.
                 if rephraseNext { typer?.stop(.other) }
                 log("rephrase \(rephraseNext ? "on" : "off") for this dictation")
-                overlay.show(recordingText, color: .systemRed, pulse: true)
+                showRecordingPill()
             }
         }
         return true
@@ -3041,7 +3447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// False, with a message, when the microphone is blocked.
     private func microphoneAllowed() -> Bool {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .denied else { return true }
-        overlay.show("Microphone is off. Allow ClaudeDictate in Privacy & Security", color: .systemOrange,
+        overlay.show("Microphone is off. Allow VoiceHitch in Privacy & Security", color: .systemOrange,
                      pulse: false, hideAfter: 3.5)
         resultLine.title = "Last: microphone access is off"
         return false
@@ -3114,10 +3520,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Menu and status
 
     private var recordingText: String {
-        (mode == .handsFree
+        guard session.isListening else { return "Connecting… speak when this turns red" }
+        return (mode == .handsFree
             ? "Hands-free: tap \(handsFreeLabel) to stop"
             : "Recording… release \(hotKeyLabel) to stop")
             + (rephraseNext ? " · Rephrase" : "")
+    }
+
+    private func showRecordingPill() {
+        overlay.show(recordingText, color: session.isListening ? .systemRed : .systemYellow, pulse: true)
     }
 
     private func render(_ state: SessionState) {
@@ -3127,13 +3538,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch state {
         case .starting:
             sessionInput = AudioInputs.defaultID()
-            (symbol, text) = ("hourglass", "Starting Claude Code…")
+            (symbol, text) = ("hourglass", "Starting \(session.provider.toolName)…")
         case .ready:
             (symbol, text) = hotKeyRegistered
                 ? ("mic", "Ready: hold \(hotKeyLabel) to dictate, double-tap for hands-free")
-                : ("exclamationmark.triangle", "Allow ClaudeDictate under Accessibility to enable the \(hotKeyLabel) key")
+                : ("exclamationmark.triangle", "Allow VoiceHitch under Accessibility to enable the \(hotKeyLabel) key")
         case .recording:
-            (symbol, text) = ("mic.fill", recordingText)
+            (symbol, text) = (session.isListening ? "mic.fill" : "ellipsis.circle", recordingText)
         case .transcribing:
             (symbol, text) = ("ellipsis.circle", "Transcribing…")
         case .cancelling:
@@ -3141,19 +3552,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .needsTrust:
             (symbol, text, needsSetup) = ("exclamationmark.triangle", "One-time setup needed", true)
         case .notInstalled:
-            (symbol, text, needsSetup) = ("exclamationmark.triangle", "Claude Code is not installed", true)
+            (symbol, text, needsSetup) = ("exclamationmark.triangle", "\(session.provider.toolName) is not installed", true)
         case .notSignedIn:
-            (symbol, text, needsSetup) = ("exclamationmark.triangle", "Claude Code needs a subscription sign-in", true)
+            (symbol, text, needsSetup) = ("exclamationmark.triangle", "\(session.provider.toolName) needs a sign-in", true)
         case .stopped:
-            (symbol, text) = ("mic.slash", "Claude session stopped")
+            (symbol, text) = ("mic.slash", "\(session.provider.label) session stopped")
         case .failed(let reason):
             (symbol, text) = ("exclamationmark.triangle", reason)
         }
         statusLine.title = text
         accessItem.isHidden = hotKeyRegistered
         if let button = statusItem.button {
-            button.image = statusImage(symbol, recording: state == .recording, description: text)
-            button.toolTip = "ClaudeDictate: \(text)"
+            button.image = statusImage(symbol, recording: session.isListening, description: text)
+            button.toolTip = "VoiceHitch: \(text)"
         }
         // Hands-free and hold modes end when the session leaves recording.
         if state != .recording && state != .cancelling && mode != .idle {
@@ -3163,7 +3574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         switch state {
         case .recording:
-            overlay.show(recordingText, color: .systemRed, pulse: true)
+            showRecordingPill()
             Focus.wake(NSWorkspace.shared.frontmostApplication)
         case .transcribing:
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
@@ -3175,7 +3586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if restartWhenIdle {
                 restartWhenIdle = false
                 if AudioInputs.defaultID() != sessionInput {
-                    log("microphone changed while busy; restarting Claude session")
+                    log("microphone changed while busy; restarting the session")
                     DispatchQueue.main.async { self.session.start() }
                 }
             }
@@ -3183,10 +3594,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !shownReadyHint {
                 shownReadyHint = true
                 if hotKeyRegistered {
-                    overlay.show("ClaudeDictate is ready. Hold \(hotKeyLabel) to dictate", color: .systemGreen,
+                    overlay.show("VoiceHitch is ready. Hold \(hotKeyLabel) to dictate", color: .systemGreen,
                                  pulse: false, hideAfter: 3)
                 } else {
-                    overlay.show("Almost ready: allow ClaudeDictate under Accessibility", color: .systemOrange,
+                    overlay.show("Almost ready: allow VoiceHitch under Accessibility", color: .systemOrange,
                                  pulse: false, hideAfter: 6)
                 }
             }
@@ -3235,16 +3646,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // English (no letters beyond the Latin ranges) is pasted at once, untouched.
         guard Settings.translateToEnglish, Translator.needsTranslation(text),
-              let claude = session.claudePath else {
+              let tool = session.toolPath else {
             place(text, dictation: dictation, typer: typer)
             return
         }
         resultLine.title = "Last: translating…"
         overlay.show("Translating…", color: .systemYellow, pulse: true)
         let started = Date()
+        let provider = session.provider
         polishing += 1
         DispatchQueue.global().async {
-            let english = Translator.translate(text, claude: claude)
+            let english = Translator.translate(text, provider: provider, tool: tool)
             DispatchQueue.main.async {
                 self.polishing -= 1
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
@@ -3263,7 +3675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Rephrases `text` and pastes the result.
     /// With "Translate to English" on and non-Latin text, the same call also translates.
     private func rephrase(_ text: String, dictation: Int, typer: LiveTyper?) {
-        guard let claude = session.claudePath else {
+        guard let tool = session.toolPath else {
             place(text, note: "Rephrase failed, pasted original", dictation: dictation, typer: typer)
             return
         }
@@ -3271,9 +3683,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         resultLine.title = "Last: rephrasing…"
         overlay.show("Rephrasing…", color: .systemYellow, pulse: true)
         let started = Date()
+        let provider = session.provider
         polishing += 1
         DispatchQueue.global().async {
-            let polished = Rephraser.rephrase(text, toEnglish: toEnglish, claude: claude)
+            let polished = Rephraser.rephrase(text, toEnglish: toEnglish, provider: provider, tool: tool)
             DispatchQueue.main.async {
                 self.polishing -= 1
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
@@ -3466,6 +3879,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshKeyMenus()
     }
 
+    // MARK: Provider
+
+    private func refreshProviderMenu() {
+        providerMenu.removeAllItems()
+        for provider in Provider.allCases {
+            let item = NSMenuItem(title: "\(provider.label) (\(provider.toolName))",
+                                  action: #selector(chooseProvider(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = provider.rawValue
+            item.state = provider == session.provider ? .on : .off
+            providerMenu.addItem(item)
+        }
+        providerItem.title = "Provider: \(session.provider.label)"
+    }
+
+    @objc private func chooseProvider(_ sender: NSMenuItem) {
+        guard let provider = (sender.representedObject as? String).flatMap(Provider.init) else { return }
+        use(provider)
+    }
+
+    private func use(_ provider: Provider) {
+        guard provider != session.provider else { return }
+        switch session.state {
+        case .recording, .transcribing, .cancelling:
+            overlay.show("Finish this dictation first", color: .systemOrange, pulse: false, hideAfter: 2.5)
+            return
+        default: break
+        }
+        log("provider: \(provider.rawValue)")
+        Settings.provider = provider
+        shownReadyHint = false
+        alertedFor = nil
+        session.use(provider)
+        refreshProviderMenu()
+    }
+
     // MARK: Microphone
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -3507,7 +3956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // inputChanged() runs through the change listener and restarts the session.
     }
 
-    /// Claude Code may keep using the microphone it started with, so the hidden
+    /// The tool may keep using the microphone it started with, so the hidden
     /// session restarts on the new one. Changes often come in bursts, hence the delay.
     private func inputChanged() {
         refreshMicrophones()
@@ -3521,7 +3970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard AudioInputs.defaultID() != sessionInput else { return }
         switch session.state {
         case .ready, .failed:
-            log("microphone changed; restarting Claude session")
+            log("microphone changed; restarting the session")
             session.start()
         case .starting, .recording, .transcribing, .cancelling:
             restartWhenIdle = true
@@ -3555,7 +4004,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 self.showUpdateItem()
                 if problem == nil {
-                    self.overlay.show("ClaudeDictate \(release.version) is ready: choose Restart to Update in the menu",
+                    self.overlay.show("VoiceHitch \(release.version) is ready: choose Restart to Update in the menu",
                                       color: .systemBlue, pulse: false, hideAfter: 5)
                 }
             }
@@ -3596,15 +4045,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .success(let release):
                 self.noteRelease(release)
                 if self.availableUpdate == nil {
-                    alert.messageText = "ClaudeDictate is up to date"
+                    alert.messageText = "VoiceHitch is up to date"
                     alert.informativeText = "Version \(Updates.currentVersion) is the newest release."
                 } else if Updater.canInstall && release.dmg != nil {
-                    alert.messageText = "ClaudeDictate \(release.version) is downloading"
+                    alert.messageText = "VoiceHitch \(release.version) is downloading"
                     alert.informativeText = "When it is ready, the menu shows \"Restart to Update\"."
                 } else {
-                    alert.messageText = "ClaudeDictate \(release.version) is available"
+                    alert.messageText = "VoiceHitch \(release.version) is available"
                     alert.informativeText = "You have version \(Updates.currentVersion). This copy cannot update "
-                        + "itself here, so open the release page, download ClaudeDictate.dmg and follow its "
+                        + "itself here, so open the release page, download \(Updates.imageName) and follow its "
                         + "install steps."
                     alert.addButton(withTitle: "Open Release Page")
                     alert.addButton(withTitle: "Later")
@@ -3635,7 +4084,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Opens the feedback Google Form with the app and macOS versions already filled in.
     @objc private func sendFeedback() {
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        let versions = "ClaudeDictate \(Updates.currentVersion), macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        let versions = "VoiceHitch \(Updates.currentVersion), macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
         var form = URLComponents(string: feedbackFormURL)!
         form.queryItems = [URLQueryItem(name: "usp", value: "pp_url"),
                            URLQueryItem(name: feedbackVersionField, value: versions)]
@@ -3660,26 +4109,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.addButton(withTitle: title)
             actions.append(action)
         }
+        let provider = session.provider
+        func addOtherProvider() {
+            for other in Provider.allCases where other != provider {
+                add("Use \(other.label) Instead") { self.use(other) }
+            }
+        }
         switch session.state {
         case .notInstalled:
-            alert.messageText = "Claude Code is not installed"
-            alert.informativeText = "ClaudeDictate uses the voice dictation built into Claude Code. "
-                + "Install Claude Code, sign in with your Claude subscription, then choose Try Again."
+            alert.messageText = "\(provider.toolName) is not installed"
+            alert.informativeText = "VoiceHitch uses the voice dictation built into \(provider.toolName). "
+                + "Install it, sign in with your \(provider.account) account, then choose Try Again."
             add("Try Again") { self.session.start() }
-            add("Open Install Page") { NSWorkspace.shared.open(URL(string: "https://claude.com/claude-code")!) }
+            add("Open Install Page") { NSWorkspace.shared.open(provider.installPage) }
+            addOtherProvider()
         case .notSignedIn(let reason):
-            alert.messageText = "Sign in to Claude Code"
-            alert.informativeText = "\(reason)\n\nOpen Terminal, run this command, sign in with your Claude "
-                + "subscription account, then choose Try Again:\n\nclaude auth login"
+            alert.messageText = "Sign in to \(provider.toolName)"
+            alert.informativeText = "\(reason)\n\nOpen Terminal, run this command, sign in with your "
+                + "\(provider.account) account, then choose Try Again:\n\n\(provider.signInCommand)"
             add("Try Again") { self.session.start() }
             add("Copy Command") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("claude auth login", forType: .string)
+                NSPasteboard.general.setString(provider.signInCommand, forType: .string)
             }
+            addOtherProvider()
         case .needsTrust:
             alert.messageText = "One-time setup"
-            alert.informativeText = "Claude Code asks whether it may work in the folder it is started in. "
-                + "ClaudeDictate starts it in its own empty folder:\n\n\(sessionDir.path)\n\n"
+            alert.informativeText = "\(provider.toolName) asks whether it may work in the folder it is started in. "
+                + "VoiceHitch starts it in its own empty folder:\n\n\(sessionDir.path)\n\n"
                 + "Choose Approve to answer \"Yes, I trust this folder\" for that folder."
             add("Approve") { self.session.approveTrust() }
         default:
@@ -3742,7 +4199,8 @@ if CommandLine.arguments.contains("--fix-check") {
     runFixCheck()
 }
 if CommandLine.arguments.contains("--selftest") {
-    runSelfTest(approveTrust: CommandLine.arguments.contains("--approve-trust"))
+    let gemini = CommandLine.arguments.contains("--gemini")
+    runSelfTest(provider: gemini ? .gemini : .claude, approveTrust: CommandLine.arguments.contains("--approve-trust"))
 }
 if let flag = CommandLine.arguments.firstIndex(of: "--render-check"), CommandLine.arguments.count > flag + 1 {
     renderCheck(into: CommandLine.arguments[flag + 1])
